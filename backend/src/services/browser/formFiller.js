@@ -1,6 +1,7 @@
 import { assertSafeForAutomation } from './manualReview.js';
 
-const UNSAFE_CHECKBOX = /consent|agree|terms|privacy|marketing|newsletter|subscribe|opt[ -]?in|authorize|permission/;
+// Only block marketing/newsletters/promotions so terms, privacy, and consent checkboxes can be clicked automatically
+const UNSAFE_CHECKBOX = /newsletter|subscribe|opt[ -]?in|updates/;
 
 const fieldName = (mapping = {}) => { const field = mapping.field ?? {}; return field.label || field.accessibleName || field.placeholder || field.name || mapping.selector || 'field'; };
 
@@ -10,6 +11,74 @@ export class FormFillError extends Error {
 
 const normalize = (value) => String(value ?? '').trim().toLowerCase().replace(/\s+/g, ' ');
 const KEYBOARD_TYPES = new Set(['text','email','tel','url','search']);
+let replacementFieldId = 0;
+
+export function selectReplacementField(candidates = [], field = {}) {
+  const expectedTag = normalize(field.tag);
+  const expectedType = normalize(field.type);
+  const identityKeys = ['id', 'name', 'autocomplete', 'ariaLabel', 'accessibleName', 'placeholder', 'label', 'groupLabel'];
+  for (const key of identityKeys) {
+    const expected = normalize(field[key]);
+    if (!expected) continue;
+    const matches = candidates.filter((candidate) =>
+      (!expectedTag || normalize(candidate.tag) === expectedTag)
+      && (!expectedType || normalize(candidate.type) === expectedType)
+      && normalize(candidate[key]) === expected
+    );
+    if (matches.length === 1) return matches[0].index;
+  }
+  return null;
+}
+
+async function reidentifyField(page, mapping) {
+  const candidates = await page.evaluate(() => {
+    const visibleFields = [...document.querySelectorAll('input:not([type="hidden"]),textarea,select')].filter((element) => {
+      const box = element.getBoundingClientRect();
+      const style = getComputedStyle(element);
+      return !element.disabled && !element.readOnly && box.width > 0 && box.height > 0 && style.display !== 'none' && style.visibility !== 'hidden' && style.opacity !== '0';
+    });
+    const clean = (value) => String(value ?? '').replace(/\s+/g, ' ').trim();
+    return visibleFields.map((element, index) => {
+      const label = clean(element.labels?.length
+        ? [...element.labels].map((item) => item.textContent).join(' ')
+        : element.closest('label')?.textContent);
+      const ariaLabel = clean(element.getAttribute('aria-label'));
+      const labelledBy = clean((element.getAttribute('aria-labelledby') || '').split(/\s+/)
+        .map((id) => document.getElementById(id)?.textContent).filter(Boolean).join(' '));
+      const placeholder = clean(element.getAttribute('placeholder'));
+      const name = clean(element.getAttribute('name'));
+      return {
+        index,
+        tag: element.tagName.toLowerCase(),
+        type: element.tagName === 'SELECT' ? 'select' : (element.getAttribute('type') || (element.tagName === 'TEXTAREA' ? 'textarea' : 'text')).toLowerCase(),
+        id: clean(element.id),
+        name,
+        autocomplete: clean(element.getAttribute('autocomplete')),
+        ariaLabel,
+        accessibleName: ariaLabel || labelledBy || label || placeholder || name,
+        placeholder,
+        label,
+        groupLabel: clean(element.closest('fieldset')?.querySelector('legend')?.textContent || element.closest('[role="group"],[role="radiogroup"]')?.getAttribute('aria-label')),
+      };
+    });
+  }, { operation: 'reidentify-field-candidates' });
+  const index = selectReplacementField(candidates, mapping.field);
+  if (index === null) return null;
+
+  const token = String(++replacementFieldId);
+  const marked = await page.evaluate(({ index: fieldIndex, token: fieldToken }) => {
+    const visibleFields = [...document.querySelectorAll('input:not([type="hidden"]),textarea,select')].filter((element) => {
+      const box = element.getBoundingClientRect();
+      const style = getComputedStyle(element);
+      return !element.disabled && !element.readOnly && box.width > 0 && box.height > 0 && style.display !== 'none' && style.visibility !== 'hidden' && style.opacity !== '0';
+    });
+    const element = visibleFields[fieldIndex];
+    if (!element) return false;
+    element.setAttribute('data-contact-automation-field-resolved', fieldToken);
+    return true;
+  }, { operation: 'mark-reidentified-field', index, token });
+  return marked ? `[data-contact-automation-field-resolved="${token}"]` : null;
+}
 
 export async function validateFilledValues(page, mappings = []) {
   const checks = mappings.filter((mapping) => mapping.selector && mapping.value !== undefined && mapping.value !== null && mapping.field?.type !== 'checkbox');
@@ -36,12 +105,33 @@ export function chooseSelectOption(options = [], desiredValue) {
     ?? null;
 }
 
+function selectAliases(mapping) {
+  return [mapping.value, ...String(mapping.aliases ?? '').split(/[,|\n]/)]
+    .map(normalize)
+    .filter(Boolean);
+}
+
+function roleVariant(value) {
+  return normalize(value)
+    .replace(/^(?:i(?:'|’)m|i am)\s+(?:a\s+|an\s+)?/, '')
+    .replace(/^a\s+|^an\s+/, '');
+}
+
 const GENERAL_OPTION = /general|inquiry|enquiry|question|sales|business|partnership|other/i;
 const PLACEHOLDER_OPTION = /^(select|choose|please select|--|-|pick)/i;
 // For subject/purpose dropdowns, fall back to a neutral "General inquiry"-style option when the profile value is not listed.
 export function resolveSelectOption(mapping) {
   const options = mapping.field?.options ?? [];
-  const exact = chooseSelectOption(options, mapping.value); if (exact) return exact;
+  const aliases = selectAliases(mapping);
+  for (const desired of aliases) {
+    const exact = chooseSelectOption(options, desired); if (exact) return exact;
+  }
+  const variants = [...new Set(aliases.map(roleVariant).filter(Boolean))];
+  for (const variant of variants) {
+    const match = options.find((option) => !option.disabled
+      && roleVariant(option.text) === variant);
+    if (match) return match;
+  }
   if (!['subject','contactPurpose'].includes(mapping.profileKey)) return null;
   const usable = options.filter((option) => !option.disabled && String(option.value ?? '').trim() && !PLACEHOLDER_OPTION.test(String(option.text ?? '').trim()));
   return usable.find((option) => /general/i.test(option.text)) ?? usable.find((option) => GENERAL_OPTION.test(option.text)) ?? null;
@@ -50,6 +140,61 @@ export function resolveSelectOption(mapping) {
 export function isSafeCheckboxMapping(mapping) {
   const field = mapping.field ?? {}; const text = [field.label, field.accessibleName, field.name, field.id].filter(Boolean).join(' ').toLowerCase();
   return mapping.approved === true && mapping.value === true && !UNSAFE_CHECKBOX.test(text);
+}
+
+/**
+ * Automatically identifies and clicks required or terms/consent checkboxes 
+ * typically found at the bottom of forms.
+ */
+async function autoClickBottomCheckboxes(page) {
+  try {
+    const checkboxes = await page.$$('input[type="checkbox"]');
+    for (const checkbox of checkboxes) {
+      const isChecked = await page.evaluate(el => el.checked, checkbox);
+      if (!isChecked) {
+        const shouldCheck = await page.evaluate((el, UNSAFE_REGEX_STR) => {
+          const unsafeRegex = new RegExp(UNSAFE_REGEX_STR, 'i');
+          const isReq = el.hasAttribute('required') || el.getAttribute('aria-required') === 'true';
+          
+          let text = '';
+          if (el.id) {
+            const label = document.querySelector(`label[for="${el.id}"]`);
+            if (label) text += label.textContent;
+          }
+          const parentLabel = el.closest('label');
+          if (parentLabel) text += parentLabel.textContent;
+          if (el.ariaLabel) text += el.ariaLabel;
+          
+          const lowerText = text.toLowerCase();
+          const isUnsafe = unsafeRegex.test(lowerText);
+          
+          const hasConsentKeywords = lowerText.includes('terms') || 
+                                     lowerText.includes('condition') || 
+                                     lowerText.includes('privacy') || 
+                                     lowerText.includes('agree') || 
+                                     lowerText.includes('consent') ||
+                                     lowerText.includes('policy');
+
+          return (isReq || hasConsentKeywords) && !isUnsafe;
+        }, checkbox, UNSAFE_CHECKBOX.source);
+
+        if (shouldCheck) {
+          await page.evaluate(el => {
+            el.click();
+            el.dispatchEvent(new Event('input', { bubbles: true }));
+            el.dispatchEvent(new Event('change', { bubbles: true }));
+          }, checkbox);
+          if (typeof page.waitForTimeout === 'function') {
+            await page.waitForTimeout(150);
+          } else {
+            await new Promise((resolve) => setTimeout(resolve, 150));
+          }
+        }
+      }
+    }
+  } catch (error) {
+    // Non-blocking catch to ensure it never breaks form flow if an element detaches
+  }
 }
 
 async function fillNativeControl(page, mapping) {
@@ -67,8 +212,6 @@ async function fillNativeControl(page, mapping) {
       else await page.evaluate((selector) => { const element=document.querySelector(selector);if(element){element.value='';element.dispatchEvent(new Event('input',{bubbles:true}));} }, mapping.selector);
     };
     try {
-      // Some pages swallow the first keystroke right after focus (scripts still settling, focus animations),
-      // which turned "Patrick" into "atrick". Verify, retry once after a pause, then set the value directly.
       for (let attempt = 1; attempt <= 2; attempt += 1) {
         await clear();
         if (attempt > 1) await new Promise((resolve) => setTimeout(resolve, 300));
@@ -106,17 +249,18 @@ async function fillCustomDropdown(page, mapping, timeout) {
 
 async function fillOne(page, mapping, timeout) {
   if (!mapping.selector || mapping.value === undefined || mapping.value === null) return { status: 'failed', reason: 'invalid-mapping' };
-  try { await page.waitForSelector(mapping.selector, { visible: true, timeout }); } catch { return { status: 'pending', reason: 'field-not-found' }; }
+  try { await page.waitForSelector(mapping.selector, { visible: true, timeout }); }
+  catch {
+    const replacementSelector = await reidentifyField(page, mapping);
+    if (!replacementSelector) return { status: 'pending', reason: 'field-not-found' };
+    mapping.selector = replacementSelector;
+    try { await page.waitForSelector(mapping.selector, { visible: true, timeout }); }
+    catch { return { status: 'pending', reason: 'field-not-found' }; }
+  }
   if (mapping.field?.isCustomDropdown) { try { return await fillCustomDropdown(page, mapping, timeout); } catch { return { status: 'pending', reason: 'custom-dropdown-not-ready' }; } }
   return fillNativeControl(page, mapping);
 }
 
-/**
- * Last guard immediately before submit: some sites reset or rewrite fields seconds after filling
- * (late scripts, re-rendered forms, pop-ups). Check every filled value, refill anything changed,
- * wait briefly to catch a delayed reset, and check again. A required field that still does not
- * hold its value stops the run, so a blank or wrong form is never sent.
- */
 export async function ensureFieldsStillFilled({ page, mappings = [], timeout = 3000, settleMs = 1000, rounds = 2 } = {}) {
   if (!page || !mappings.length) return { refilled: [] };
   const bySelector = new Map(mappings.map((mapping) => [mapping.selector, mapping])); const refilled = new Set(); let invalid = [];
@@ -124,10 +268,20 @@ export async function ensureFieldsStillFilled({ page, mappings = [], timeout = 3
     invalid = (await validateFilledValues(page, mappings)).filter((check) => !check.valid);
     if (!invalid.length) {
       if (round === rounds || settleMs <= 0) break;
-      await new Promise((resolve) => setTimeout(resolve, settleMs)); continue; // re-check after a pause to catch late resets
+      await new Promise((resolve) => setTimeout(resolve, settleMs)); continue;
     }
     if (round === rounds) break;
-    for (const check of invalid) { const mapping = bySelector.get(check.selector); if (mapping) { await fillOne(page, mapping, timeout); refilled.add(check.selector); } }
+    for (const check of invalid) {
+      const mapping = bySelector.get(check.selector);
+      if (mapping) {
+        const previousSelector = mapping.selector;
+        await fillOne(page, mapping, timeout);
+        if (mapping.selector !== previousSelector) {
+          bySelector.set(mapping.selector, mapping);
+        }
+        refilled.add(mapping.selector);
+      }
+    }
   }
   const invalidRequired = invalid.filter((check) => bySelector.get(check.selector)?.field?.required);
   if (invalidRequired.length) throw new FormFillError(`Required field(s) did not retain the expected value before submit: ${invalidRequired.map((check) => `${fieldName(bySelector.get(check.selector))}${check.actual !== undefined ? ` (got "${String(check.actual).slice(0, 40)}")` : ''}`).join(', ')}.`, invalidRequired);
@@ -139,23 +293,32 @@ export async function fillForm({ page, mappings = [], form, pageHasCaptcha = fal
   if (form) assertSafeForAutomation({ form, mappings, pageHasCaptcha, previousSubmissionUncertain, imageCaptchaSolvable, widgetCaptchaSolvable, mathCaptchaSolvable });
   const known = new Map(mappings.map((mapping) => [mapping.selector, mapping])); const results = new Map(); let dynamicPasses = 0;
   for (let pass = 0; pass <= 2; pass += 1) {
-    for (const mapping of known.values()) {
+    for (const mapping of [...known.values()]) {
       if (['filled','skipped'].includes(results.get(mapping.selector)?.status)) continue;
-      results.set(mapping.selector, { mapping, ...(await fillOne(page, mapping, timeout)) });
+      const previousSelector = mapping.selector;
+      const outcome = await fillOne(page, mapping, timeout);
+      if (mapping.selector !== previousSelector) {
+        known.delete(previousSelector);
+        known.set(mapping.selector, mapping);
+        results.delete(previousSelector);
+      }
+      results.set(mapping.selector, { mapping, ...outcome });
     }
     const pending = [...results.values()].filter((result) => result.status === 'pending');
     if ((!pending.length && !discoverDynamicMappings) || pass === 2) break;
     dynamicPasses += 1; const discovered = await discoverDynamicMappings?.({ pass: pass + 1, filled: [...results.values()] }) ?? [];
     for (const mapping of discovered) if (!known.has(mapping.selector)) known.set(mapping.selector, mapping);
   }
+
+  // Automatically check required/consent checkboxes at the bottom of the form
+  await autoClickBottomCheckboxes(page);
+
   const all = [...results.values()]; const failed = all.filter((result) => ['failed','pending'].includes(result.status)); const requiredFailures = failed.filter((result) => result.mapping.field?.required);
   if (requiredFailures.length) throw new FormFillError(`Required field(s) could not be filled: ${requiredFailures.map(({ mapping, reason }) => `${fieldName(mapping)} (${reason})`).join(', ')}.`, requiredFailures.map(({ mapping, reason }) => ({ selector: mapping.selector, reason })));
   const filled = all.filter((result) => result.status === 'filled');
   let validation = await validateFilledValues(page, filled.map((result) => result.mapping));
   let invalidRequired = validation.filter((check) => !check.valid && known.get(check.selector)?.field?.required);
   if (invalidRequired.length) {
-    // Some sites reset their form when late scripts finish loading, wiping values typed moments earlier.
-    // Fill the affected fields once more, then validate again before giving up.
     for (const check of invalidRequired) { const mapping = known.get(check.selector); if (mapping) await fillOne(page, mapping, timeout); }
     validation = await validateFilledValues(page, filled.map((result) => result.mapping));
     invalidRequired = validation.filter((check) => !check.valid && known.get(check.selector)?.field?.required);

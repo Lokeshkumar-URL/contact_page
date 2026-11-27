@@ -60,6 +60,19 @@ npm start
 
 Configure the server's service manager with backend as its working directory, environment variables, automatic restart, and sufficient shutdown time for the app to persist state. Check GET /api/health before running any jobs.
 
+## Persist mappings and deploy updates
+
+Approved field mappings are stored in `backend/storage/field-mappings.json`. Keep this file when migrating servers and place it in the new server's storage directory before starting the backend. The Docker Compose setup mounts `backend/storage` into the container, so rebuilding the image does not replace persisted mappings; back up the storage directory before changing hosts or cleaning deployment data.
+
+After updating the source on a Docker Compose host, rebuild and restart the backend to load code changes:
+
+```sh
+docker compose build --no-cache backend
+docker compose up -d backend
+```
+
+If a Sheet row failed due to stale form fields, use the dashboard's Retry action or reset that row's status to `Pending` before running it again. Do not retry a row when the prior submission outcome is uncertain.
+
 ## Frontend and access
 
 Build the frontend with VITE_API_BASE_URL=/api and VITE_API_AUTH_TOKEN unset/empty when using the same-origin reverse-proxy layout below. Run `npm run build --workspace frontend` from the repository root, then serve frontend/dist.

@@ -61,6 +61,21 @@ test('real browser: contact form built from <div>s (no <form> tag) is detected',
   });
 });
 
+test('real browser: HubSpot forms injected into about:blank iframes are detected', async (t) => {
+  await withPage(t, '<iframe id="hs-form-iframe-0" class="hs-form-iframe" title="Form 0"></iframe>', async (page) => {
+    const frame = page.frames().find((candidate) => candidate !== page.mainFrame());
+    await frame.setContent(`<form id="hubspot-form"><h2>Request a demo</h2>
+      <label for="name">First name</label><input id="name" name="firstname">
+      <label for="email">Email</label><input id="email" name="email" type="email">
+      <label for="message">Message</label><textarea id="message" name="message"></textarea>
+      <button type="submit">Submit</button></form>`);
+    const extracted = await extractForms({ page, timeout: 1000 });
+    assert.equal(extracted.context, frame);
+    assert.equal(extracted.selectedForm.id, 'hubspot-form');
+    assert.equal(extracted.frameUrl, 'about:blank');
+  });
+});
+
 test('real browser: invisible reCAPTCHA does not block, checkbox reCAPTCHA does', async (t) => {
   const form = (extra) => `<form id="contact"><h2>Contact</h2><input name="name" placeholder="Name"><input type="email" name="email"><textarea name="message"></textarea>${extra}<button>Send</button></form>`;
   await withPage(t, form('<div class="grecaptcha-badge" style="width:256px;height:60px"><iframe src="https://www.google.com/recaptcha/api2/anchor?size=invisible" style="width:256px;height:60px"></iframe></div>'), async (page) => {

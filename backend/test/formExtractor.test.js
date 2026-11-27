@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { FormNotFoundError, extractForms, rankForms, scoreForm, selectContactForm } from '../src/services/browser/formExtractor.js';
+import { FormNotFoundError, extractForms, rankForms, scoreForm, selectContactForm, selectContactFormAction } from '../src/services/browser/formExtractor.js';
 
 const contactForm = {
   index: 1, selector: '#contact-form', id: 'contact-form', name: 'contact', action: 'https://example.com/contact', method: 'post', ariaLabel: 'Contact us', className: 'contact-form', heading: 'Get in touch', text: 'Contact our team',
@@ -23,6 +23,16 @@ test('form scoring selects the contact form when multiple forms exist', () => {
   assert.equal(ranked[0].id, 'contact-form'); assert.ok(ranked[0].score > ranked[1].score);
   assert.equal(selectContactForm([search, contactForm]).selected.id, 'contact-form');
   assert.ok(scoreForm(contactForm).score >= 25);
+});
+
+test('hidden forms are excluded and only safe in-page sales/demo CTAs are selected', () => {
+  assert.throws(() => selectContactForm([{ ...contactForm, visible: false }]), FormNotFoundError);
+  assert.equal(selectContactFormAction([
+    { index: 0, tag: 'A', text: 'Book a demo', href: '/demo', visible: true },
+    { index: 1, tag: 'BUTTON', text: 'Request a demo', type: 'submit', visible: true },
+    { index: 2, tag: 'A', text: 'See demo', href: '#', visible: true },
+  ]), 2);
+  assert.equal(selectContactFormAction([{ index: 3, tag: 'A', text: 'Contact Sales', href: 'https://other.example/contact', visible: true }]), null);
 });
 
 test('extraction preserves field metadata, options, controls, and validation messages', async () => {
@@ -69,4 +79,9 @@ test('embedded form providers are inspected when the main page has no contact fo
 test('custom date and time schedulers require manual review instead of reporting no form', async () => {
   const page={waitForFunction:async()=>{throw new Error('none');},evaluate:async()=>({forms:[],pageHasCaptcha:false,unsupportedScheduling:true})};
   await assert.rejects(()=>extractForms({page,timeout:1}),(error)=>error.code==='MANUAL_REVIEW'&&error.reasons[0].code==='UNSUPPORTED_MULTI_STEP');
+});
+
+test('a service-area restriction is reported for manual review instead of attempting hidden fields', async () => {
+  const page = { evaluate: async () => ({ forms: [], pageHasCaptcha: false, regionRestricted: true }) };
+  await assert.rejects(() => extractForms({ page, timeout: 1 }), (error) => error.code === 'MANUAL_REVIEW' && error.reasons[0].code === 'REGION_RESTRICTION');
 });

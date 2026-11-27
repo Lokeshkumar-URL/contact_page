@@ -13,13 +13,39 @@ function fixture({ failureAt } = {}) {
     mapFieldsWithClaudeFallback: step('map', { mappings: [{ selector: '#email', value: 'a@example.com', field: form.fields[0] }], unresolved: [], claudeUsed: false }), getApprovedCustomFields:async()=>[],recordFieldSuggestions:async()=>[],fillForm: step('fill', { filled: [{}] }),
     captureScreenshot: step('screenshot', 'proof.png'), verifySubmission: step('verify', { outcome: 'success', evidence: 'Thank you' }), submitForm: step('submit', async (args) => { if (args.dryRun) return { verificationEvidence: 'Form filled and validated; submission skipped.' }; const result = await args.waitForResult(page, {}); return { verificationEvidence: result.evidence }; }),
   };
-  return { calls, manager, services };
+  return { calls, manager, services, page };
 }
 
 test('dry-run pipeline connects every stage, returns a terminal result, and closes the page', async () => {
   const setup = fixture(); const result = await processWebsite({ url: 'https://example.com', rowNumber: 2 }, { runId: 'run-1', config: { dryRun: true }, profile: { email: 'a@example.com' }, browserManager: setup.manager, services: setup.services });
   assert.equal(result.status, 'Success'); assert.equal(result.dryRun, true); assert.equal(result.contactPageUrl, 'https://example.com/contact'); assert.equal(result.screenshot, 'proof.png');
   assert.deepEqual(setup.calls, ['createPage','navigate','popups','discover','navigate','popups','extract','select','map','fill','screenshot','submit','closePage']);
+});
+
+test('pipeline uses an explicitly supplied form URL before discovering a contact page', async () => {
+  const setup = fixture(); const url = 'https://example.com/request-a-demo';
+  const result = await processWebsite({ url, rowNumber: 22 }, { runId: 'run-22', config: { dryRun: true }, profile: { email: 'a@example.com' }, browserManager: setup.manager, services: setup.services });
+  assert.equal(result.status, 'Success'); assert.equal(result.contactPageUrl, url);
+  assert.equal(setup.calls.includes('discover'), false); assert.equal(setup.calls.filter((call) => call === 'extract').length, 1);
+});
+
+test('settles explicit, discovered, and alternate pages before form extraction', async () => {
+  const direct = fixture(); direct.page.waitForFunction = async () => { direct.calls.push('settled'); };
+  await processWebsite({ url: 'https://example.com/request-a-demo', rowNumber: 23 }, { config: { dryRun: true }, browserManager: direct.manager, services: direct.services });
+  assert.ok(direct.calls.indexOf('settled') < direct.calls.indexOf('extract'));
+
+  const alternate = fixture(); alternate.page.waitForFunction = async () => { alternate.calls.push('settled'); };
+  const originalExtract = alternate.services.extractForms; let first = true;
+  alternate.services.extractForms = async (...args) => {
+    if (first) { first = false; alternate.calls.push('extract'); throw Object.assign(new Error('No form'), { code: 'FORM_NOT_FOUND' }); }
+    return originalExtract(...args);
+  };
+  alternate.services.findAlternateFormPage = async () => { alternate.calls.push('alternate'); return { url: 'https://example.com/book-a-demo', method: 'alternate-rules' }; };
+  await processWebsite({ url: 'https://example.com', rowNumber: 24 }, { config: { dryRun: true }, browserManager: alternate.manager, services: alternate.services });
+  const settles = alternate.calls.flatMap((call, index) => call === 'settled' ? [index] : []);
+  const extracts = alternate.calls.flatMap((call, index) => call === 'extract' ? [index] : []);
+  assert.equal(extracts.length, 2);
+  assert.ok(extracts.every((index, extractionIndex) => settles[extractionIndex] < index));
 });
 
 test('confirmed live pipeline delegates result verification and reports evidence', async () => {
@@ -61,6 +87,44 @@ test('pipeline records unresolved fields and includes approved registry mappings
   setup.services.recordFieldSuggestions=async(input)=>{recorded=input;return [];};
   await processWebsite({url:'https://example.com',rowNumber:8},{runId:'run-6',config:{dryRun:true},profile:{email:'a@example.com'},browserManager:setup.manager,services:setup.services});
   assert.equal(recorded.websiteUrl,'https://example.com');assert.equal(recorded.fields[0].field.label,'Extra field');
+});
+
+test('stale field selectors trigger one settled re-extract and remap with approved mappings', async () => {
+  const setup = fixture(); let extractionCount = 0; let mappingCount = 0; let fillCount = 0;
+  setup.page.waitForFunction = async () => { setup.calls.push('settled'); };
+  setup.services.extractForms = async () => {
+    setup.calls.push('extract');
+    extractionCount += 1;
+    const selector = extractionCount === 1 ? '#old-email' : '#fresh-email';
+    const field = { index: 0, selector, tag: 'input', type: 'email', name: 'email', label: 'Work email', accessibleName: 'Work email', required: true, fillable: true };
+    return [{ selector: '#contact', id: 'contact', fields: [field], submitButtons: [{ selector: '#send', text: 'Send' }] }];
+  };
+  setup.services.getApprovedCustomFields = async () => [{ fieldName: 'Practice size', aliases: 'Office count', value: '1-5' }];
+  setup.services.mapFieldsWithClaudeFallback = async ({ fields, profile }) => {
+    mappingCount += 1;
+    assert.equal(profile.customFields.find((item) => item.fieldName === 'Practice size')?.value, '1-5');
+    return { mappings: [{ selector: fields[0].selector, value: 'a@example.com', field: fields[0] }], unresolved: [], claudeUsed: false };
+  };
+  setup.services.fillForm = async ({ mappings }) => {
+    fillCount += 1;
+    if (fillCount === 1) throw Object.assign(new Error('Required field selector is stale.'), {
+      code: 'FORM_FILL_FAILED',
+      details: [{ selector: mappings[0].selector, reason: 'field-not-found' }],
+    });
+    assert.equal(mappings[0].selector, '#fresh-email');
+    return { filled: [{ mapping: mappings[0] }] };
+  };
+  setup.services.ensureFieldsStillFilled = async () => ({ refilled: [] });
+
+  const result = await processWebsite({ url: 'https://example.com', rowNumber: 25 }, {
+    config: { dryRun: true }, browserManager: setup.manager, services: setup.services,
+  });
+
+  assert.equal(result.status, 'Success');
+  assert.equal(extractionCount, 2);
+  assert.equal(mappingCount, 2);
+  assert.equal(fillCount, 2);
+  assert.ok(setup.calls.lastIndexOf('settled') < setup.calls.lastIndexOf('extract'));
 });
 
 for (const dryRun of [true, false]) {

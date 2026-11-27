@@ -1,6 +1,8 @@
+import { FormNotFoundError } from './formExtractor.js';
+
 const RELIABLE_SCORE = 55;
 const UNCERTAIN_SCORE = 25;
-export const COMMON_CONTACT_PATHS = ['/contact', '/contact-us', '/contactus', '/get-in-touch', '/contact-sales', '/about/contact', '/company/contact', '/get-a-quote', '/quote', '/enquiry', '/inquiry', '/book-a-demo', '/request-a-demo', '/schedule-a-demo', '/demo'];
+export const COMMON_CONTACT_PATHS = ['/contact', '/contact-us', '/contactus', '/get-in-touch', '/contact-sales', '/about/contact', '/company/contact', '/get-a-quote', '/request-quote', '/free-quote', '/quote', '/request-service', '/book-service', '/schedule-service', '/service-request', '/services/contact', '/estimate', '/enquiry', '/inquiry', '/book-a-demo', '/request-a-demo', '/schedule-a-demo', '/demo'];
 
 export class ContactPageNotFoundError extends Error {
   constructor(message = 'No reliable contact page was found.') { super(message); this.name = 'ContactPageNotFoundError'; this.code = 'CONTACT_PAGE_NOT_FOUND'; this.stage = 'contact_discovery'; this.retryable = false; }
@@ -23,6 +25,7 @@ export function scoreContactCandidate(candidate) {
   if (/\bcontact( us)?\b/.test(text)) add(45, 'contact-text');
   else if (/\b(get in touch|reach out|let'?s talk|write to us|send us a message|drop us a line|talk to an expert|speak to (?:sales|an expert|us))\b/.test(text) || /get-in-touch|lets-talk/.test(path)) add(45, 'contact-phrase');
   if (/\b(get a )?quote\b/.test(text) || path.includes('quote')) add(42, 'quote');
+  else if (/\b(request|book|schedule) (a )?service\b|\bservice request\b|\bestimate\b/.test(text) || /\/(?:request-service|book-service|schedule-service|service-request|services\/contact|estimate)(?:\/|$)/.test(path)) add(45, 'service-request');
   if (/\b(enquiry|inquiry|enquire|inquire)\b/.test(text) || /enquir|inquir/.test(path)) add(38, 'enquiry');
   if (/\b(sales|talk to us|reach us)\b/.test(text)) add(25, 'sales-contact');
   if (/\b(book|request|schedule|get) (a )?demo\b/.test(text) || /(?:book|request)[-_]?(?:a[-_]?)?demo|\/demo\b/.test(path)) add(46, 'demo-form');
@@ -87,5 +90,5 @@ export async function findAlternateFormPage({ page, baseUrl = page.url(), resolv
     const selection = await resolveWithClaude(uncertain); const validated = validateSelectedCandidate(selection, uncertain, baseUrl);
     if (validated) return { ...validated, method: 'alternate-claude' };
   }
-  throw new ContactPageNotFoundError('The contact page had no form and no reliable Demo, Quote, Enquiry, or Sales form link was found.');
+  throw new FormNotFoundError('The contact page had no form and no reliable Demo, Quote, Enquiry, or Sales form link was found.');
 }

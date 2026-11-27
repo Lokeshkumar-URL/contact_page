@@ -1,16 +1,21 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { FormFillError, chooseSelectOption, fillForm, isSafeCheckboxMapping } from '../src/services/browser/formFiller.js';
+import { FormFillError, chooseSelectOption, fillForm, isSafeCheckboxMapping, resolveSelectOption } from '../src/services/browser/formFiller.js';
 import { ManualReviewError } from '../src/services/browser/manualReview.js';
 
 const mapping = (selector, overrides = {}) => ({ selector, value: 'Example value', field: { selector, tag: 'input', type: 'text', required: false, label: '', accessibleName: '', name: '', id: '', options: [], ...overrides.field }, ...overrides });
 
-function mockPage({ missing = new Set() } = {}) {
-  const calls = { wait: [], evaluate: [], click: [], type: [], keys: [], waitForFunction: 0 };
+function mockPage({ missing = new Set(), replacementCandidates = [] } = {}) {
+  const calls = { wait: [], evaluate: [], click: [], type: [], keys: [], marked: [], waitForFunction: 0 };
   return {
     calls,
     waitForSelector: async (selector) => { calls.wait.push(selector); if (missing.has(selector)) throw new Error('missing'); return {}; },
-    evaluate: async (_callback, argument) => { calls.evaluate.push(argument); return Array.isArray(argument) ? argument.map((item) => ({ selector: item.selector, valid: true })) : { status: 'filled' }; },
+    evaluate: async (_callback, argument) => {
+      calls.evaluate.push(argument);
+      if (argument?.operation === 'reidentify-field-candidates') return replacementCandidates;
+      if (argument?.operation === 'mark-reidentified-field') { calls.marked.push(argument); return true; }
+      return Array.isArray(argument) ? argument.map((item) => ({ selector: item.selector, valid: true })) : { status: 'filled' };
+    },
     click: async (selector, options) => calls.click.push({ selector, options }),
     type: async (selector, value, options) => calls.type.push({ selector, value, options }),
     keyboard: { press: async (key) => calls.keys.push(key) },
@@ -23,6 +28,23 @@ test('select matching supports values, visible text, and state-code labels', () 
   assert.equal(chooseSelectOption(options, 'DE').value, 'DE');
   assert.equal(chooseSelectOption(options, 'Sales enquiry').value, 'sales');
   assert.equal(chooseSelectOption(options, 'missing'), null);
+});
+
+test('custom select aliases and role-phrase variants match dropdown labels', () => {
+  const result = mapping('#role', {
+    value: "I'm a patient",
+    aliases: "I'm a patient,I'm a developer",
+    field: {
+      tag: 'select',
+      type: 'select',
+      options: [
+        { value: '', text: 'Select...', disabled: true },
+        { value: 'patient', text: 'Patient', disabled: false },
+        { value: 'developer', text: 'Developer', disabled: false },
+      ],
+    },
+  });
+  assert.equal(resolveSelectOption(result).value, 'patient');
 });
 
 test('text, email, telephone, textarea, select, and radio mappings are filled', async () => {
@@ -65,6 +87,31 @@ test('new dynamic fields can be discovered and filled in a later pass', async ()
 test('an unavailable required field produces a typed non-retryable failure', async () => {
   const required = mapping('#required', { field: { required: true } });
   await assert.rejects(() => fillForm({ page: mockPage({ missing: new Set(['#required']) }), mappings: [required], timeout: 1 }), (error) => error instanceof FormFillError && error.code === 'FORM_FILL_FAILED' && error.details[0].selector === '#required');
+});
+
+test('a replaced field is re-identified by unique matching metadata', async () => {
+  const replacement = mapping('#stale', { field: { id: 'old-email', label: 'Work email', accessibleName: 'Work email', type: 'email', required: true } });
+  const page = mockPage({
+    missing: new Set(['#stale']),
+    replacementCandidates: [{ index: 0, tag: 'input', type: 'email', id: 'new-email', name: 'email', label: 'Work email', accessibleName: 'Work email' }],
+  });
+  const result = await fillForm({ page, mappings: [replacement] });
+  assert.equal(result.filled.length, 1);
+  assert.match(result.filled[0].mapping.selector, /data-contact-automation-field-resolved/);
+  assert.deepEqual(page.calls.marked.map((item) => item.index), [0]);
+});
+
+test('ambiguous replacement fields are not guessed', async () => {
+  const required = mapping('#stale', { field: { id: 'old-email', label: 'Work email', accessibleName: 'Work email', type: 'email', required: true } });
+  const page = mockPage({
+    missing: new Set(['#stale']),
+    replacementCandidates: [
+      { index: 0, tag: 'input', type: 'email', id: 'email-one', label: 'Work email', accessibleName: 'Work email' },
+      { index: 1, tag: 'input', type: 'email', id: 'email-two', label: 'Work email', accessibleName: 'Work email' },
+    ],
+  });
+  await assert.rejects(() => fillForm({ page, mappings: [required] }), (error) => error instanceof FormFillError && error.details[0].reason === 'field-not-found');
+  assert.equal(page.calls.marked.length, 0);
 });
 
 test('a required value rejected after filling produces a typed failure', async () => {

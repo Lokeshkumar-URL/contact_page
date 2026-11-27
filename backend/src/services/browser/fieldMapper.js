@@ -1,3 +1,5 @@
+import { getProtectedFieldReason } from './manualReview.js';
+
 const AUTO_MAP_THRESHOLD = 60;
 export const DEFAULT_SUBJECT = 'Business Inquiry';
 export const DEFAULT_CONTACT_PURPOSE = 'General Inquiry';
@@ -65,13 +67,14 @@ function customFieldDefinitions(profile = {}) {
   })).filter((definition) => definition.phrases.length && definition.value !== undefined && definition.value !== null && String(definition.value).trim());
 }
 
-function matchCustomField(signals, profile) {
+function matchCustomField(signals, profile, { registryOnly = false } = {}) {
   let best = null;
   for (const definition of customFieldDefinitions(profile)) for (const signal of signals) for (const phrase of definition.phrases) {
-    let score = 0;
-    if (signal.text === phrase) score = signal.weight + 40;
+    if (registryOnly && definition.source !== 'registry') continue;
+    let score = 0; let exact = false;
+    if (signal.text === phrase) { score = signal.weight + 40; exact = true; }
     else if (phrase.length >= 4 && signal.text.includes(phrase)) score = Math.round(signal.weight * .7) + 35;
-    if (!best || score > best.score) best = { definition, score, matchedBy: [`custom:${signal.source}:${phrase}`] };
+    if (!best || score > best.score) best = { definition, score, exact, matchedBy: [`custom:${signal.source}:${phrase}`] };
   }
   return best?.score >= AUTO_MAP_THRESHOLD ? best : null;
 }
@@ -92,14 +95,21 @@ function ignoreReason(field) {
 export function mapFields(fields=[],profile={}) {
   const values=getProfileValues(profile); const mappings=[]; const unresolved=[]; const ignored=[];
   for(const field of fields){
-    const reason=ignoreReason(field); if(reason){ignored.push({field,reason});continue;}
+    const signals=fieldSignals(field);
+    // An operator-approved mapping from Settings -> Detected field suggestions. It may lift a field that was only skipped
+    // because its NAME looked sensitive, but never one that the safety review treats as protected.
+    const registryMatch=matchCustomField(signals,profile,{registryOnly:true});
+    const reason=ignoreReason(field);
+    if(reason&&!(reason==='sensitive-or-consent'&&registryMatch&&!getProtectedFieldReason(field))){ignored.push({field,reason});continue;}
     const autocomplete=normalizeFieldText(field.autocomplete).replace(/ /g,'-'); const autocompleteKey=autocompleteMap[autocomplete];
     let winner=autocompleteKey?{key:autocompleteKey,score:140,matchedBy:[`autocomplete:${autocomplete}`]}:null;
-    const signals=fieldSignals(field);
     if(!winner){ for(const key of Object.keys(aliases)){const result=scoreKey(field,key,signals);if(!winner||result.score>winner.score)winner={key,...result};} }
-    if(!winner||winner.score<AUTO_MAP_THRESHOLD||!values[winner.key]){
-      const custom=matchCustomField(signals,profile);
-      if(custom){mappings.push({fieldIndex:field.index,selector:field.selector,field,profileKey:`custom:${custom.definition.index}`,value:custom.definition.value,score:custom.score,confidence:custom.score>=100?'high':custom.score>=75?'medium':'low',matchedBy:custom.matchedBy});continue;}
+    // Approved website-scoped mappings win over the generic profile guess (e.g. a "Title" dropdown whose options never
+    // contain the profile job title). Approved "all websites" mappings only win on an exact name match.
+    const preferRegistry=Boolean(registryMatch&&(registryMatch.definition.scope==='website'||registryMatch.exact));
+    if(preferRegistry||!winner||winner.score<AUTO_MAP_THRESHOLD||!values[winner.key]){
+      const custom=preferRegistry?registryMatch:matchCustomField(signals,profile);
+      if(custom){mappings.push({fieldIndex:field.index,selector:field.selector,field,profileKey:`custom:${custom.definition.index}`,value:custom.definition.value,aliases:String(custom.definition.aliases ?? ''),score:custom.score,confidence:custom.score>=100?'high':custom.score>=75?'medium':'low',matchedBy:custom.matchedBy});continue;}
       unresolved.push({field,bestMatch:winner?.key??null,score:winner?.score??0});continue;
     }
     mappings.push({fieldIndex:field.index,selector:field.selector,field,profileKey:winner.key,value:values[winner.key],score:winner.score,confidence:winner.score>=100?'high':winner.score>=75?'medium':'low',matchedBy:winner.matchedBy});

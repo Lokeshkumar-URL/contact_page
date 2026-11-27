@@ -1,6 +1,18 @@
 import { ManualReviewError } from './manualReview.js';
 
 const MIN_FORM_SCORE = 25;
+let contactActionId = 0;
+
+export function selectContactFormAction(candidates = []) {
+  const actionPattern = /\b(?:get|request|see|book|schedule)\s+(?:a\s+)?demo\b|\b(?:contact|talk to)\s+sales\b|\bcontact us\b|\bget in touch\b|\breach out\b/i;
+  const eligible = candidates.filter((candidate) => {
+    if (!candidate.visible || candidate.disabled || candidate.insideForm) return false;
+    if (candidate.tag === 'BUTTON' && candidate.type === 'submit') return false;
+    if (candidate.tag === 'A' && candidate.href && !candidate.href.startsWith('#') && !/^javascript:\s*(?:void\s*\(0\)|;)\s*;?$/i.test(candidate.href)) return false;
+    return actionPattern.test(`${candidate.text ?? ''} ${candidate.ariaLabel ?? ''}`);
+  });
+  return eligible[0]?.index ?? null;
+}
 
 export class FormNotFoundError extends Error {
   constructor(message = 'No reliable contact or quote form was found.') { super(message); this.name = 'FormNotFoundError'; this.code = 'FORM_NOT_FOUND'; this.stage = 'form_detection'; this.retryable = false; }
@@ -28,7 +40,7 @@ export function scoreForm(form) {
 export function rankForms(forms = []) { return forms.map(scoreForm).sort((left, right) => right.score - left.score || left.index - right.index); }
 
 export function selectContactForm(forms = []) {
-  const ranked = rankForms(forms); const selected = ranked[0];
+  const ranked = rankForms(forms.filter((form) => form.visible !== false)); const selected = ranked[0];
   if (!selected || selected.score < MIN_FORM_SCORE) throw new FormNotFoundError();
   return { selected, ranked };
 }
@@ -38,8 +50,66 @@ function analyzeForm(form) {
   return { ...form, hasCaptcha: Boolean(form.hasCaptcha), unsupportedMultiStep: Boolean(signals.hasNextControl && (signals.stepContainerCount > 1 || signals.hasProgress || signals.hiddenRequiredCount > 0)) };
 }
 
+async function revealContactForm(page, timeout) {
+  const snapshot = await page.evaluate(() => {
+    const isVisible = (element) => {
+      const box = element.getBoundingClientRect();
+      if (box.width <= 0 || box.height <= 0) return false;
+      for (let current = element; current && current !== document.body; current = current.parentElement) {
+        const style = getComputedStyle(current);
+        if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+      }
+      return true;
+    };
+    const hasVisibleForm = [...document.forms].some((form) => {
+      const fields = [...form.querySelectorAll('input:not([type="hidden"]),textarea,select')].filter(isVisible);
+      const formText = `${form.innerText || ''} ${form.id} ${form.className} ${form.action}`.toLowerCase();
+      return fields.length >= 2 && (fields.some((field) => field.tagName === 'TEXTAREA' || field.type === 'email') || /contact|demo|sales|quote|enquir|inquir/.test(formText));
+    });
+    const candidates = [...document.querySelectorAll('a[href],button,[role="button"]')].map((element, index) => ({
+      index,
+      tag: element.tagName,
+      text: (element.innerText || element.textContent || '').replace(/\s+/g, ' ').trim(),
+      ariaLabel: element.getAttribute('aria-label') || '',
+      href: element.getAttribute('href') || '',
+      type: (element.getAttribute('type') || (element.tagName === 'BUTTON' ? 'submit' : '')).toLowerCase(),
+      visible: isVisible(element),
+      disabled: Boolean(element.disabled || element.getAttribute('aria-disabled') === 'true'),
+      insideForm: Boolean(element.closest('form')),
+    }));
+    return { hasVisibleForm, candidates };
+  }, { operation: 'find-contact-form-cta' });
+  if (!snapshot || snapshot.hasVisibleForm || !Array.isArray(snapshot.candidates)) return;
+  const index = selectContactFormAction(snapshot.candidates);
+  if (index === null) return;
+
+  const token = String(++contactActionId);
+  const marked = await page.evaluate(({ index: candidateIndex, token: candidateToken }) => {
+    const element = [...document.querySelectorAll('a[href],button,[role="button"]')][candidateIndex];
+    if (!element) return false;
+    element.setAttribute('data-contact-automation-reveal', candidateToken);
+    return true;
+  }, { operation: 'mark-contact-form-cta', index, token });
+  if (!marked) return;
+  const selector = `[data-contact-automation-reveal="${token}"]`;
+  await page.waitForSelector(selector, { visible: true, timeout: Math.min(timeout, 3000) });
+  await page.click(selector);
+  if (typeof page.waitForFunction === 'function') {
+    await page.waitForFunction(() => [...document.querySelectorAll('input:not([type="hidden"]),textarea,select')].some((element) => {
+      const box = element.getBoundingClientRect();
+      if (box.width <= 0 || box.height <= 0) return false;
+      for (let current = element; current && current !== document.body; current = current.parentElement) {
+        const style = getComputedStyle(current);
+        if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+      }
+      return true;
+    }), { timeout: Math.min(timeout, 3000), polling: 200 }).catch(() => {});
+  }
+}
+
 async function extractFormsFromContext(page, timeout) {
   if (!page) throw new TypeError('A Puppeteer page is required.');
+  await revealContactForm(page, timeout);
   if (typeof page.waitForFunction === 'function') {
     try {
       await page.waitForFunction(() => [...document.forms].some((form) => {
@@ -54,6 +124,15 @@ async function extractFormsFromContext(page, timeout) {
     const textFromIds = (ids) => clean(String(ids ?? '').split(/\s+/).map((id) => document.getElementById(id)?.textContent).filter(Boolean).join(' '));
     const getLabel = (control) => clean(control.labels?.length ? [...control.labels].map((label) => label.textContent).join(' ') : control.closest('label')?.textContent);
     const accessibleName = (control) => clean(control.getAttribute('aria-label') || textFromIds(control.getAttribute('aria-labelledby')) || getLabel(control) || control.getAttribute('placeholder') || control.getAttribute('name'));
+    const isFieldVisible = (control) => {
+      const box = control.getBoundingClientRect();
+      if (box.width <= 0 || box.height <= 0) return false;
+      for (let element = control; element && element !== document.body; element = element.parentElement) {
+        const style = getComputedStyle(element);
+        if (style.visibility === 'hidden' || style.display === 'none' || style.opacity === '0') return false;
+      }
+      return true;
+    };
     // Only CAPTCHAs a person must interact with block automation. Invisible reCAPTCHA v3 / invisible
     // hCaptcha are scored by the site itself on submit, exactly as for any visitor.
     const captchaSelector = 'iframe[src*="recaptcha"],iframe[src*="hcaptcha"],iframe[src*="turnstile"],iframe[src*="challenges.cloudflare.com"],.g-recaptcha,.h-captcha,.cf-turnstile,[data-sitekey]';
@@ -75,21 +154,36 @@ async function extractFormsFromContext(page, timeout) {
     }
     const pageText = clean(document.body?.innerText).toLowerCase();
     const unsupportedScheduling = /what time works best|select (?:your )?(?:preferred )?date.{0,80}time|meeting duration|choose a time|schedule (?:your |a )?(?:free )?demo/.test(pageText);
+    const regionRestricted = /(?:your|this) location (?:appears to be |is )?outside (?:of )?(?:weave'?s|our|the) service area/.test(pageText);
     const forms = containers.map((form, formIndex) => {
       form.setAttribute('data-contact-automation-form', String(formIndex));
-      const formSelector = form.id ? `#${CSS.escape(form.id)}` : `form[data-contact-automation-form="${formIndex}"]`;
+      const formSelector = form.id ? `#${CSS.escape(form.id)}` : `[data-contact-automation-form="${formIndex}"]`;
+      // Prefer selectors that survive a re-render: a unique #id, then a unique [name], and only then the injected
+      // data-attribute (which a framework re-render removes, leaving a stale selector).
+      const uniqueSelector = (selector) => { try { return document.querySelectorAll(selector).length === 1; } catch { return false; } };
+      const selectorFor = (control, type, fieldIndex) => {
+        if (control.id) { const byId = `#${CSS.escape(control.id)}`; if (uniqueSelector(byId)) return byId; }
+        const name = control.getAttribute('name');
+        if (name) {
+          const byName = `[name="${CSS.escape(name)}"]${['radio','checkbox'].includes(type) && control.value ? `[value="${CSS.escape(control.value)}"]` : ''}`;
+          if (uniqueSelector(byName)) return byName;
+          if (uniqueSelector(`${formSelector} ${byName}`)) return `${formSelector} ${byName}`;
+        }
+        return `[data-contact-automation-field="${formIndex}-${fieldIndex}"]`;
+      };
       const controls = [...form.querySelectorAll('input,textarea,select,button,[role="button"]')].filter((control) => control.tagName !== 'BUTTON' || !control.closest('[role="listbox"],[role="menu"]'));
       const fieldElements = controls.filter((control) => ['INPUT','TEXTAREA','SELECT'].includes(control.tagName) && !['submit','button','reset','image'].includes((control.getAttribute('type') || '').toLowerCase()));
       const fields = fieldElements.map((control, fieldIndex) => {
         const tag = control.tagName.toLowerCase(); const type = tag === 'input' ? (control.getAttribute('type') || 'text').toLowerCase() : tag;
         const groupLabel = clean(control.closest('fieldset')?.querySelector('legend')?.textContent || control.closest('[role="group"],[role="radiogroup"]')?.getAttribute('aria-label'));
+        const visible = isFieldVisible(control);
         control.setAttribute('data-contact-automation-field', `${formIndex}-${fieldIndex}`);
         return {
-          index: fieldIndex, selector: control.id ? `#${CSS.escape(control.id)}` : control.getAttribute('name') ? `${formSelector} [name="${CSS.escape(control.getAttribute('name'))}"]${['radio','checkbox'].includes(type)&&control.value?`[value="${CSS.escape(control.value)}"]`:''}` : `[data-contact-automation-field="${formIndex}-${fieldIndex}"]`,
+          index: fieldIndex, selector: selectorFor(control, type, fieldIndex),
           tag, type, name: control.getAttribute('name') || '', id: control.id || '', label: getLabel(control), groupLabel, accessibleName: accessibleName(control),
           placeholder: control.getAttribute('placeholder') || '', autocomplete: control.getAttribute('autocomplete') || '', ariaDescribedBy: control.getAttribute('aria-describedby') || '',
-          required: control.required || control.getAttribute('aria-required') === 'true', disabled: control.disabled, readOnly: control.readOnly, checked: ['checkbox','radio'].includes(type) ? control.checked : undefined,
-          fillable: !control.disabled && !control.readOnly && !['hidden','submit','button','reset','image','file'].includes(type), isCustomDropdown: control.getAttribute('role') === 'combobox' || control.getAttribute('aria-haspopup') === 'listbox',
+          required: control.required || control.getAttribute('aria-required') === 'true', disabled: control.disabled, readOnly: control.readOnly, visible, checked: ['checkbox','radio'].includes(type) ? control.checked : undefined,
+          fillable: visible && !control.disabled && !control.readOnly && !['hidden','submit','button','reset','image','file'].includes(type), isCustomDropdown: control.getAttribute('role') === 'combobox' || control.getAttribute('aria-haspopup') === 'listbox',
           options: tag === 'select' ? [...control.options].map((option) => ({ value: option.value, text: clean(option.textContent), disabled: option.disabled })) : [],
         };
       });
@@ -171,18 +265,19 @@ async function extractFormsFromContext(page, timeout) {
       }
       const nextControls = controls.filter((control) => /^(next|continue|proceed)$/i.test(clean(control.textContent || control.value || control.getAttribute('aria-label'))));
       const stepContainers = form.querySelectorAll('[data-step],.form-step,.step-pane,[aria-label*="step" i]');
-      const hiddenRequiredCount = fields.filter((field) => field.required && fieldElements[field.index] && (fieldElements[field.index].hidden || fieldElements[field.index].getAttribute('aria-hidden') === 'true')).length;
+      const hiddenRequiredCount = fields.filter((field) => field.required && !field.visible).length;
       const heading = clean(form.querySelector('h1,h2,h3,legend,[role="heading"]')?.textContent);
       const validationMessages = [...form.querySelectorAll('[role="alert"],[aria-live],.error,.invalid-feedback,.field-error')].map((element) => clean(element.textContent)).filter(Boolean).slice(0, 20);
       return {
         index: formIndex, selector: formSelector, id: form.id || '', name: form.getAttribute('name') || '',
         action: form.action || '', method: (form.method || 'get').toLowerCase(), ariaLabel: form.getAttribute('aria-label') || '', className: form.className || '', heading, text: clean(form.innerText).slice(0, 500),
-        fields, submitButtons, validationMessages, hasCaptcha: interactiveCaptchas(form).length > 0, captchaKind: captchaKind(form), imageCaptcha, mathCaptcha, formless: form.tagName !== 'FORM',
+        fields, submitButtons, validationMessages, hasCaptcha: interactiveCaptchas(form).length > 0, captchaKind: captchaKind(form), imageCaptcha, mathCaptcha, formless: form.tagName !== 'FORM', visible: fields.some((field) => field.visible),
         multiStepSignals: { hasNextControl: nextControls.length > 0, stepContainerCount: stepContainers.length, hasProgress: Boolean(form.querySelector('progress,[role="progressbar"],[aria-label*="step" i]')), hiddenRequiredCount },
       };
     });
-    return { forms, pageHasCaptcha, pageCaptchaKind: captchaKind(document), unsupportedScheduling };
+    return { forms, pageHasCaptcha, pageCaptchaKind: captchaKind(document), unsupportedScheduling, regionRestricted };
   });
+  if (extracted.regionRestricted) throw new ManualReviewError([{ code: 'REGION_RESTRICTION', message: 'The site reports that this location is outside its service area; its demo form is unavailable.' }]);
   const analyzed = extracted.forms.map(analyzeForm);
   if (!analyzed.length && extracted.unsupportedScheduling) throw new ManualReviewError([{ code: 'UNSUPPORTED_MULTI_STEP', message: 'The page uses a date/time scheduling flow that requires an explicitly approved appointment slot.', selector: '' }]);
   const { selected, ranked } = selectContactForm(analyzed);
@@ -190,6 +285,7 @@ async function extractFormsFromContext(page, timeout) {
 }
 
 const FORM_FRAME_URL = /emailmeform|hubspot|hsforms|jotform|typeform|formstack|marketo|pardot|salesforce|wufoo|cognitoforms|zohopublic|forms\.zoho|123formbuilder|paperform|tally\.so|formsite|pipedrive|webforms|forms\./i;
+const FORM_FRAME_HINT = /\bform\b|hsforms|hubspot/i;
 const NON_FORM_FRAME_URL = /recaptcha|hcaptcha|challenges\.cloudflare|youtube|vimeo|google\.com\/maps|maps\.google|doubleclick|googletagmanager|googlesyndication|facebook|twitter|linkedin\.com\/(?!.*form)|stripe|intercom|drift|zendesk|hotjar|calendly/i;
 
 export async function extractForms({ page, timeout = 5000 } = {}) {
@@ -199,9 +295,29 @@ export async function extractForms({ page, timeout = 5000 } = {}) {
     const main = page.mainFrame?.();
     for (const frame of page.frames()) {
       const url = frame.url?.() ?? '';
-      if (frame === main || !/^https?:/i.test(url) || NON_FORM_FRAME_URL.test(url)) continue;
+      if (frame === main || NON_FORM_FRAME_URL.test(url)) continue;
+      let frameHint = typeof frame.name === 'function' ? frame.name() : '';
+      if (/^about:(?:blank|srcdoc)(?:#.*)?$/i.test(url)) {
+        if (typeof frame.frameElement !== 'function') continue;
+        const element = await frame.frameElement();
+        try {
+          frameHint += ` ${await element.evaluate((iframe) => [
+            iframe.id,
+            iframe.getAttribute('name'),
+            iframe.title,
+            iframe.className,
+            iframe.getAttribute('src'),
+          ].filter(Boolean).join(' '))}`;
+        } finally {
+          await element.dispose();
+        }
+        if (!FORM_FRAME_HINT.test(frameHint)) continue;
+      } else if (!/^https?:/i.test(url)) continue;
       // Known form providers get the full wait; any other embedded frame gets a quick look.
-      if (contexts.length < 10) contexts.push({ context: frame, timeout: FORM_FRAME_URL.test(url) ? timeout : Math.min(timeout, 1500) });
+      if (contexts.length < 10) contexts.push({
+        context: frame,
+        timeout: FORM_FRAME_URL.test(`${url} ${frameHint}`) || FORM_FRAME_HINT.test(frameHint) ? timeout : Math.min(timeout, 1500),
+      });
     }
   }
   const candidates = [];

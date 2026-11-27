@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
+  COMMON_CONTACT_PATHS,
   ContactPageNotFoundError,
   findAlternateFormPage,
   findContactPage,
@@ -53,6 +54,24 @@ test('common paths are tried when scanned links are not reliable', async () => {
   assert.equal(page.calls.goto.length, 2);
 });
 
+test('default common paths discover the configured quote and service routes', async () => {
+  const paths = ['/request-quote', '/get-a-quote', '/free-quote', '/quote', '/request-service', '/book-service', '/schedule-service', '/service-request', '/services/contact', '/estimate'];
+  for (const path of paths) {
+    assert.ok(COMMON_CONTACT_PATHS.includes(path), `${path} should be included in the default paths`);
+    const page = mockPage({ paths: { [path]: {} } });
+    const result = await findContactPage({ page });
+    assert.equal(new URL(result.url).pathname, path);
+    assert.equal(result.method, 'common-path');
+  }
+});
+
+test('service and estimate links receive contact-form scores', () => {
+  for (const path of ['/request-service', '/book-service', '/schedule-service', '/service-request', '/services/contact', '/estimate']) {
+    const candidate = scoreContactCandidate({ url: `https://example.com${path}`, text: '', context: 'nav' });
+    assert.ok(candidate.score >= 55, `${path} should be ranked as a reliable contact-form link`);
+  }
+});
+
 test('Claude is used only for uncertain candidates and its choice is validated', async () => {
   const page = mockPage({ links: [{ href: '/sales', text: 'Sales', context: 'body' }] });
   const result = await findContactPage({ page, commonPaths: [], resolveWithClaude: async (candidates) => ({ url: candidates[0].url }) });
@@ -82,4 +101,13 @@ test('alternate form discovery follows a Demo or Quote CTA after a contact page 
   ] });
   const result = await findAlternateFormPage({ page, baseUrl: 'https://example.com/contact' });
   assert.equal(result.url, 'https://example.com/book-a-demo'); assert.equal(result.method, 'alternate-rules');
+});
+
+test('alternate discovery reports a missing form rather than a missing contact page', async () => {
+  const url = 'https://example.com/schedule-a-demo';
+  const page = mockPage({ baseUrl: url, links: [{ href: '/privacy', text: 'Privacy', context: 'footer' }] });
+  await assert.rejects(
+    () => findAlternateFormPage({ page, baseUrl: url }),
+    (error) => error.code === 'FORM_NOT_FOUND' && error.stage === 'form_detection' && /no form/i.test(error.message),
+  );
 });
