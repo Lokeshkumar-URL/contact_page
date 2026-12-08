@@ -1,3 +1,5 @@
+import { normalizeWebsiteUrl } from '../../utils/normalizeWebsiteUrl.js';
+
 export const SHEET_HEADERS = Object.freeze({
   url: 'URL', status: 'Status', reason: 'Reason', timestamp: 'Timestamp', screenshot: 'Screenshot',
   runId: 'Run ID', attemptCount: 'Attempt Count', contactPageUrl: 'Contact Page URL',
@@ -25,7 +27,7 @@ export function parseRows(values = []) {
   const columns = createColumnMap(values[0]);
   const rows = values.slice(1).map((cells, index) => {
     const get = (header) => cells[columns.get(header)] ?? '';
-    return { rowNumber: index + 2, url: String(get(SHEET_HEADERS.url)).trim(), status: get(SHEET_HEADERS.status), reason: get(SHEET_HEADERS.reason), timestamp: get(SHEET_HEADERS.timestamp), screenshot: get(SHEET_HEADERS.screenshot), runId: get(SHEET_HEADERS.runId), attemptCount: Number(get(SHEET_HEADERS.attemptCount)) || 0, contactPageUrl: get(SHEET_HEADERS.contactPageUrl), claudeUsed: get(SHEET_HEADERS.claudeUsed), verificationEvidence: get(SHEET_HEADERS.verificationEvidence), reservedAt: get(SHEET_HEADERS.reservedAt) };
+    return { rowNumber: index + 2, url: normalizeWebsiteUrl(get(SHEET_HEADERS.url)), status: get(SHEET_HEADERS.status), reason: get(SHEET_HEADERS.reason), timestamp: get(SHEET_HEADERS.timestamp), screenshot: get(SHEET_HEADERS.screenshot), runId: get(SHEET_HEADERS.runId), attemptCount: Number(get(SHEET_HEADERS.attemptCount)) || 0, contactPageUrl: get(SHEET_HEADERS.contactPageUrl), claudeUsed: get(SHEET_HEADERS.claudeUsed), verificationEvidence: get(SHEET_HEADERS.verificationEvidence), reservedAt: get(SHEET_HEADERS.reservedAt) };
   });
   return { columns, rows };
 }

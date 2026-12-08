@@ -41,6 +41,12 @@ test('reader validates headers and returns only pending URL rows', async () => {
   await assert.rejects(() => readSheetRows({ sheets: invalid, spreadsheetId: 'sheet-1' }), /missing required columns/i);
 });
 
+test('reader adds HTTPS to a bare website domain from the URL column', async () => {
+  const sheets = createMockSheets({ sheetValues: [headers, ['www.example.com', 'Pending', '', '', '', '', '0']] });
+  const result = await readSheetRows({ sheets, spreadsheetId: 'sheet-1' });
+  assert.equal(result.rows[0].url, 'https://www.example.com');
+});
+
 test('reservation rechecks status and run ID before marking rows Processing', async () => {
   const sheets = createMockSheets({ verificationValues: ['Pending', '', 'Success', 'other-run'] });
   const { columns, rows } = await readSheetRows({ sheets, spreadsheetId: 'sheet-1' });

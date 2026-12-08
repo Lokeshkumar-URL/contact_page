@@ -140,11 +140,17 @@ export async function dismissFieldMapping(id, { filePath = defaultPath } = {}) {
   }, filePath);
 }
 
-// Only approved mappings are ever used by automation. A website-scoped mapping is returned for its own domain only.
+// Only approved mappings are ever used by automation, and every one of them is available on every website.
+// Order = priority: this website's own approvals, then "global" ones, then those approved on other websites
+// (returned as scope "shared", which the mapper treats more carefully). Newest approval first within each group.
 export async function getApprovedCustomFields(websiteUrl, { filePath = defaultPath } = {}) {
   const domain = domainFrom(websiteUrl); const all = await listFieldMappings({ filePath });
-  return all.filter((item) => item.status === 'approved' && String(item.value ?? '').trim() && (item.scope === 'global' || (domain && item.domain === domain)))
-    .map((item) => ({ fieldName: item.fieldName, aliases: item.aliases, value: item.value, scope: item.scope, source: 'registry' }));
+  const own = (item) => Boolean(domain && item.domain === domain);
+  const rank = (item) => own(item) ? 0 : item.scope === 'global' ? 1 : 2;
+  const dismissedHere = new Set(all.filter((item) => item.status === 'dismissed' && own(item)).map((item) => labelKey(item.fieldName)));
+  return all.filter((item) => item.status === 'approved' && String(item.value ?? '').trim() && (rank(item) < 2 || !dismissedHere.has(labelKey(item.fieldName))))
+    .sort((a, b) => rank(a) - rank(b) || String(b.approvedAt ?? '').localeCompare(String(a.approvedAt ?? '')))
+    .map((item) => ({ fieldName: item.fieldName, aliases: item.aliases, value: item.value, scope: item.scope === 'global' ? 'global' : own(item) ? 'website' : 'shared', source: 'registry' }));
 }
 
 export function resetFieldMappingRegistryForTests() { loadedPath = ''; mappings = []; mutationQueue = Promise.resolve(); }

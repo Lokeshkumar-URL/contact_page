@@ -41,6 +41,17 @@ export default function FieldMappingRegistry() {
     catch (reason) { setError(getOperatorErrorMessage(reason)); }
   }
 
+  async function edit(mapping) {
+    const value = window.prompt(`New value for "${mapping.fieldName}" (${mapping.domain})${mapping.options?.length ? `\nChoices: ${mapping.options.join(', ')}` : ''}`, mapping.value);
+    if (!value?.trim()) return;
+    setError('');
+    try { await apiRequest(`/field-mappings/${mapping.id}/approve`, { method: 'POST', body: JSON.stringify({ value, aliases: mapping.aliases ?? '', scope: mapping.scope === 'global' ? 'global' : 'website' }) }); await refresh({ quiet: true }); }
+    catch (reason) { setError(getOperatorErrorMessage(reason)); }
+  }
+  function remove(mapping) {
+    if (window.confirm(`Remove the approved value "${mapping.value}" for "${mapping.fieldName}"?`)) void dismiss(mapping);
+  }
+
   const matches = useCallback((mapping) => { const needle = filter.trim().toLowerCase(); return !needle || `${mapping.domain} ${mapping.fieldName}`.toLowerCase().includes(needle); }, [filter]);
   const pending = useMemo(() => registry.pending.filter(matches), [registry.pending, matches]);
   const approved = useMemo(() => registry.approved.filter(matches), [registry.approved, matches]);
@@ -61,11 +72,11 @@ export default function FieldMappingRegistry() {
             ? <select value={draft.value ?? ''} onChange={(event) => updateDraft(mapping.id, 'value', event.target.value)}><option value="">Choose an option…</option>{mapping.options.map((option) => <option key={option} value={option}>{option}</option>)}</select>
             : <input value={draft.value ?? ''} onChange={(event) => updateDraft(mapping.id, 'value', event.target.value)} placeholder="Enter exact value or option" />}</label>
           <label className="field"><span>Alternative names</span><input value={draft.aliases} onChange={(event) => updateDraft(mapping.id, 'aliases', event.target.value)} placeholder="Comma-separated aliases" /></label>
-          <label className="field"><span>Scope</span><select value={draft.scope} onChange={(event) => updateDraft(mapping.id, 'scope', event.target.value)}><option value="website">This website only ({mapping.domain})</option><option value="global">All websites</option></select></label>
+          <label className="field"><span>Scope</span><select value={draft.scope} onChange={(event) => updateDraft(mapping.id, 'scope', event.target.value)}><option value="website">All websites with the same field name (contact profile wins)</option><option value="global">All websites, and replace contact profile value</option></select></label>
         </div>
         <div className="mapping-actions"><button className="secondary-button" type="button" onClick={() => dismiss(mapping)}>Dismiss</button><button className="primary-button" type="button" onClick={() => approve(mapping)}>Approve mapping</button></div>
       </article>;
     })}</div>}
-    <div className="approved-mappings"><h3>Approved mappings</h3>{approved.length === 0 ? <p className="empty-mappings">No backend mappings approved yet.</p> : <div className="approved-mapping-grid">{approved.map((mapping) => <div key={mapping.id}><strong>{mapping.fieldName}</strong><span>{mapping.value}</span><small>{mapping.scope === 'global' ? 'All websites' : mapping.domain}</small>{approvedProblem(mapping) && <small className="control-error">Did not work on the last run: {mapping.failureReason}</small>}</div>)}</div>}</div>
+    <div className="approved-mappings"><h3>Approved mappings</h3>{approved.length === 0 ? <p className="empty-mappings">No backend mappings approved yet.</p> : <div className="approved-mapping-grid">{approved.map((mapping) => <div key={mapping.id}><strong>{mapping.fieldName}</strong><span>{mapping.value}</span><small>{mapping.scope === 'global' ? 'All websites' : `All websites · approved on ${mapping.domain}`}</small>{approvedProblem(mapping) && <small className="control-error">Did not work on the last run: {mapping.failureReason}</small>}<div className="mapping-actions"><button className="secondary-button" type="button" onClick={() => edit(mapping)}>Edit</button><button className="secondary-button" type="button" onClick={() => remove(mapping)}>Remove</button></div></div>)}</div>}</div>
   </section>;
 }

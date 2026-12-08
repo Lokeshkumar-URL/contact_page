@@ -22,7 +22,7 @@ export class BrowserManager {
     this.state = 'launching';
     this.launchPromise = (async () => {
       try {
-        this.browser = await this.puppeteer.launch({ headless: this.options.headless, args: ['--disable-dev-shm-usage'], ...this.options.launchOptions });
+        this.browser = await this.puppeteer.launch({ headless: this.options.headless, args: ['--disable-dev-shm-usage', '--disable-blink-features=AutomationControlled', '--disable-background-timer-throttling', '--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding'], ...this.options.launchOptions });
         this.browser.once?.('disconnected', () => this.handleDisconnected());
         this.state = 'ready'; activeManagers.add(this); this.logger.info('Puppeteer browser launched', { headless: this.options.headless }); return this.browser;
       } catch (cause) { this.state = 'failed'; throw new BrowserLifecycleError('Puppeteer could not launch Chrome.', { code: 'BROWSER_LAUNCH_FAILED', cause }); }
@@ -34,10 +34,21 @@ export class BrowserManager {
   async createPage({ viewport = this.options.viewport, navigationTimeout = this.options.navigationTimeout, actionTimeout = this.options.actionTimeout, userAgent } = {}) {
     if (this.state !== 'ready') await this.launch();
     try {
-      const page = await this.browser.newPage(); this.pages.add(page);
+      // Each website gets its own window: in a background TAB, clicking and typing stall until the tab is shown
+      // (filling a short form took ~45 s instead of 2 s when several websites ran at once).
+      const page = await this.browser.newPage({ type: 'window' }); this.pages.add(page);
       if (viewport) await page.setViewport(viewport);
       page.setDefaultNavigationTimeout(navigationTimeout); page.setDefaultTimeout(actionTimeout);
       if (userAgent) await page.setUserAgent(userAgent);
+      else if (typeof this.browser.userAgent === 'function' && typeof page.setUserAgent === 'function') {
+        // Headless Chrome announces itself as "HeadlessChrome", which many firewalls answer with HTTP 403.
+        try { const current = await this.browser.userAgent(); if (/HeadlessChrome/i.test(current)) await page.setUserAgent(current.replace(/HeadlessChrome/gi, 'Chrome')); } catch { /* keep the default user agent */ }
+      }
+      // Present an ordinary browser profile; sites that block "navigator.webdriver" otherwise return 403 or a challenge page.
+      try {
+        await page.setExtraHTTPHeaders?.({ 'Accept-Language': 'en-US,en;q=0.9' });
+        await page.evaluateOnNewDocument?.(() => { try { Object.defineProperty(navigator, 'webdriver', { get: () => undefined }); } catch { /* already defined */ } });
+      } catch { /* cosmetic hardening only */ }
       page.once?.('close', () => this.pages.delete(page));
       page.once?.('error', (error) => { this.logger.error('Puppeteer page crashed', { error }); this.pages.delete(page); void this.safeClosePage(page); });
       return page;

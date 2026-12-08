@@ -117,6 +117,14 @@ export default function ContactProfileForm({ initialProfile = {}, onSave }) {
         {errors.message && <span className="field-error" id="message-profile-error" role="alert">{errors.message}</span>}
       </label>
 
+      <div className="form-divider" />
+      <div className="form-section-heading compact-section"><div><h2>Claude answers for new questions</h2><p>When a website asks something not covered above, Claude answers from the details you write here. Dates and numbers are filled only if you give them. Uses your Anthropic API key and needs an approved contact message.</p></div></div>
+      <label className="field"><span><input type="checkbox" name="claudeAnswers" checked={profile.claudeAnswers === true} onChange={(event) => { setProfile((current) => ({ ...current, claudeAnswers: event.target.checked })); setSaved(false); }} /> Let Claude answer new questions</span></label>
+      <label className="field message-field">
+        <span>Details Claude may use</span>
+        <textarea name="answerFacts" value={profile.answerFacts ?? ''} onChange={updateField} maxLength="2000" rows="6" placeholder={'Write only true details, one per line. For example:\nPurpose: ...\nTravel dates: ...\nGroup size: ...\nCountry: United States'} />
+      </label>
+
       <div className="form-actions">
         <span className="save-status" role="status">{saved ? 'Contact profile saved for this session.' : 'Review the profile before running automation.'}</span>
         <div className="button-group"><button className="secondary-button" type="button" onClick={handleReset}>Reset changes</button><button className="primary-button" type="submit">Save contact profile</button></div>
