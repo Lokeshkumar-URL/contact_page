@@ -2,6 +2,7 @@ const MARKETING = /newsletter|subscribe|opt[ -]?in/;
 const LEGAL = /terms|conditions|privacy|legal|declaration|certif|authorize|consent|agree|acknowledge/;
 const LOGIN = /login|log in|sign in|account password|member portal/;
 const PAYMENT = /payment|credit card|debit card|card number|cvv|cvc|billing|expiry|expiration/;
+const UNSAFE_CHECKBOX = /newsletter|subscribe|opt[ -]?in|updates/;
 
 export class ManualReviewError extends Error {
   constructor(reasons, message = `Manual review required: ${reasons.map((reason) => `${reason.code}: ${reason.message}`).join('; ')}`) {
@@ -10,6 +11,9 @@ export class ManualReviewError extends Error {
 }
 
 const fieldText = (field = {}) => [field.label, field.groupLabel, field.accessibleName, field.name, field.id, field.placeholder].filter(Boolean).join(' ').toLowerCase();
+const isAutoCheckableRequiredCheckbox = (field = {}) => String(field.type ?? '').toLowerCase() === 'checkbox'
+  && field.required === true
+  && !UNSAFE_CHECKBOX.test(fieldText(field));
 
 export function findManualReviewReasons({ form = {}, mappings = [], pageHasCaptcha = false, previousSubmissionUncertain = false, imageCaptchaSolvable = false, widgetCaptchaSolvable = false, mathCaptchaSolvable = false, captchaKind = null } = {}) {
   const reasons = [];
@@ -24,10 +28,14 @@ export function findManualReviewReasons({ form = {}, mappings = [], pageHasCaptc
   if (previousSubmissionUncertain) add('UNCERTAIN_PREVIOUS_SUBMISSION', 'A previous submission may have occurred.');
   for (const field of fields) {
     const text = fieldText(field); const selector = field.selector ?? '';
-    if (field.type === 'file') add('FILE_UPLOAD', 'File uploads require manual review.', selector);
+    // A login form is not a contact form, so credentials always stop the run, mandatory or not.
     if (field.type === 'password' || LOGIN.test(text)) add('LOGIN_REQUIRED', 'Login or account credentials are required.', selector);
+    // Only MANDATORY fields can force a manual review. An optional upload, payment, consent or declaration field is simply
+    // left empty (it is never auto-filled, see fieldMapper), so the form can still be submitted and reach Success.
+    if (field.required !== true) continue;
+    if (field.type === 'file') add('FILE_UPLOAD', 'File uploads require manual review.', selector);
     if (PAYMENT.test(text) || ['cc-number','cc-csc','cc-exp','cc-exp-month','cc-exp-year'].includes(field.autocomplete)) add('PAYMENT_FIELD', 'Payment information must never be filled automatically.', selector);
-   
+
     // NOTE: Checkboxes are excluded from triggering marketing or legal manual review stops
     // so that formFiller.js can automatically click them instead.
     if (field.type !== 'checkbox' && field.type !== 'radio') {
@@ -36,7 +44,7 @@ export function findManualReviewReasons({ form = {}, mappings = [], pageHasCaptc
     }
   }
   const mappedSelectors = new Set(mappings.filter((mapping) => mapping.value !== undefined && mapping.value !== null && mapping.value !== '').map((mapping) => mapping.selector));
-  for (const field of fields.filter((candidate) => candidate.required && candidate.fillable !== false && !(candidate.isCaptcha || (imageCaptchaSelector && candidate.selector === imageCaptchaSelector)))) {
+  for (const field of fields.filter((candidate) => candidate.required && candidate.fillable !== false && !isAutoCheckableRequiredCheckbox(candidate) && !(candidate.isCaptcha || (imageCaptchaSelector && candidate.selector === imageCaptchaSelector)))) {
     const mapping = mappings.find((candidate) => candidate.selector === field.selector);
     if (!mappedSelectors.has(field.selector) || mapping?.ambiguous === true || (Number.isFinite(mapping?.confidence) && mapping.confidence < 0.8)) { const name=field.label||field.groupLabel||field.accessibleName||field.name||field.id||field.selector; add('AMBIGUOUS_REQUIRED_FIELD', `Required field "${name}" could not be mapped with confidence.`, field.selector); }
   }

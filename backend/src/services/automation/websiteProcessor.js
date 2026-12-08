@@ -7,7 +7,8 @@ import { extractForms, selectContactForm } from '../browser/formExtractor.js';
 import { mapFieldsWithClaudeFallback } from '../claude/fieldMappingResolver.js';
 import { createSafeContactLinkFallback } from '../claude/contactLinkResolver.js';
 import { createSafeSubmitControlFallback } from '../claude/submitControlResolver.js';
-import { ensureFieldsStillFilled, fillForm } from '../browser/formFiller.js';
+import { ensureFieldsStillFilled, fillForm, readDropdownOptions } from '../browser/formFiller.js';
+import { answerUnmappedFields } from '../claude/answerResolver.js';
 import { captureScreenshot } from '../browser/screenshotService.js';
 import { submitForm } from '../browser/formSubmitter.js';
 import { verifySubmission } from '../browser/submissionVerifier.js';
@@ -23,7 +24,8 @@ import { env } from '../../config/env.js';
 import { assessFieldForSuggestion, getApprovedCustomFields, recordFieldSuggestions } from '../mappings/fieldMappingRegistry.js';
 
 const defaultManagers = new Map(); // one shared browser per mode, so switching Visible/Headless takes effect without a restart
-const defaults = { solveWidgetCapSolver, isCapSolverResponseReady, isVerificationComplete, solveWidgetOhMyCaptcha, navigateSafely, closeCommonPopups, findContactPage, findAlternateFormPage, extractForms, selectContactForm, mapFieldsWithClaudeFallback, createSafeContactLinkFallback, createSafeSubmitControlFallback, fillForm, captureScreenshot, submitForm, verifySubmission, solveFormImageCaptcha, solveMathCaptcha, waitForWidgetCaptcha, detectCaptcha, guardAgainstBrowserChallenge, getApprovedCustomFields, recordFieldSuggestions, ensureFieldsStillFilled };
+const defaults = { solveWidgetCapSolver, isCapSolverResponseReady, isVerificationComplete, solveWidgetOhMyCaptcha, navigateSafely, closeCommonPopups, findContactPage, findAlternateFormPage, extractForms, selectContactForm, mapFieldsWithClaudeFallback, createSafeContactLinkFallback, createSafeSubmitControlFallback, fillForm, captureScreenshot, submitForm, verifySubmission, solveFormImageCaptcha, solveMathCaptcha, waitForWidgetCaptcha, detectCaptcha, guardAgainstBrowserChallenge, getApprovedCustomFields, recordFieldSuggestions, ensureFieldsStillFilled, answerUnmappedFields, readDropdownOptions };
+const PAGE_CONTEXT_RACE = /execution context was destroyed|cannot find context|frame (?:was )?detached|detached frame|target closed/i;
 
 async function getDefaultManager(config = {}) {
   // A container/server normally has no graphical display. When the deployment
@@ -54,7 +56,7 @@ function abortIfRequested(signal) {
 
 export async function processWebsite(row, options = {}) {
   const { runId = 'standalone', config = {}, profile = config.contactProfile ?? {}, signal, claudeClient, claudeModel, claudeTracker, browserManager, previousSubmissionUncertain = false, liveConfirmed = config.liveConfirmed === true, services = {}, captchaSettings = { provider: env.captchaProvider, capSolver: { apiKey: env.capSolverApiKey, timeoutMs: env.capSolverTimeoutMs }, ohMyCaptcha: { baseUrl: env.ohMyCaptchaUrl, clientKey: env.ohMyCaptchaClientKey, timeoutMs: env.ohMyCaptchaTimeoutMs }, apiKey: env.fastCaptchaApiKey, timeoutMs: env.fastCaptchaTimeoutMs, manualEntryTimeoutMs: env.captchaManualEntryTimeoutMs, mathEnabled: env.mathCaptchaEnabled, solvingEnabled: env.captchaSolvingEnabled }, confirmationTimeoutMs = env.submitConfirmationTimeoutMs ?? 90000 } = options;
-  const api = { ...defaults, ...services }; const manager = browserManager ?? await getDefaultManager(config); let page; let screenshot = ''; let contactPageUrl = ''; let stage = 'setup'; let claudeUsed = false; let captchaTypes = []; const captchaOutcomes = {};
+  const api = { ...defaults, ...services }; const manager = browserManager ?? await getDefaultManager(config); let page; let onAbort; let screenshot = ''; let contactPageUrl = ''; let stage = 'setup'; let claudeUsed = false; let captchaTypes = []; const captchaOutcomes = {};
   // Third-party / automatic CAPTCHA solving is OFF unless CAPTCHA_SOLVING_ENABLED=true. Human verification is unaffected.
   const solvingEnabled = captchaSettings.solvingEnabled === true; const solverApiKey = solvingEnabled ? captchaSettings.apiKey : undefined;
   const capSolver = solvingEnabled && captchaSettings.provider === 'capsolver' ? { ...captchaSettings.capSolver, solvingEnabled } : undefined;
@@ -70,6 +72,8 @@ export async function processWebsite(row, options = {}) {
   const guardChallenge = async () => { try { return await api.guardAgainstBrowserChallenge({ page, timeoutMs: humanVerifyMs, signal }); } catch (error) { if (error instanceof CaptchaBlockedError) { captchaTypes = ['cloudflare_challenge']; captchaOutcomes.cloudflare_challenge = 'blocked'; } throw error; } };
   try {
     abortIfRequested(signal); page = await manager.createPage();
+    // If the site hangs and the time limit (or Stop) aborts this job, closing the page makes every pending browser call fail at once.
+    onAbort = () => { void manager.safeClosePage(page); }; if (signal?.aborted) onAbort(); else signal?.addEventListener?.('abort', onAbort, { once: true });
     stage = 'navigation'; await api.navigateSafely({ page, url: row.url, timeout: (config.timeoutSeconds ?? 45) * 1000 }); await api.closeCommonPopups({ page });
     stage = 'captcha_detection'; await guardChallenge();
     abortIfRequested(signal);
@@ -134,7 +138,7 @@ export async function processWebsite(row, options = {}) {
         const field = detail.field ?? detail.mapping?.field ?? (freshForm ?? form)?.fields?.find((candidate) => candidate.selector === detail.selector);
         if (!field) continue;
         if (detail.code && detail.code !== 'AMBIGUOUS_REQUIRED_FIELD') continue; // CAPTCHA / legal / login / payment reasons are not suggestions
-        const code = detail.reason && !detail.code ? detail.reason : 'no-profile-match';
+        const code = detail.reason ?? 'no-profile-match';
         const stale = ['field-not-found', 'field-not-found-after-fill'].includes(code);
         const reasonCode = stale && retried ? ((freshForm ?? form)?.fields?.some((candidate) => sameField(candidate, field)) ? 'selector-stale' : 'missing-after-reextract') : code;
         entries.push({ field: { ...field, selector: detail.selector ?? field.selector }, required: field.required === true, stage: stale ? 'selector' : (detail.code ? 'mapping' : 'filling'), reasonCode });
@@ -152,13 +156,38 @@ export async function processWebsite(row, options = {}) {
     };
     const mathEnabled = solvingEnabled && captchaSettings.mathEnabled !== false;
     const manualEntryTimeoutMs = humanVerifyMs;
+    // Optional: Claude answers the questions nothing else could map. A Claude problem never fails the website.
+    let claudeNotes = [];
+    const addClaudeAnswers = async (mapped, context) => {
+      claudeNotes = [];
+      if (effectiveProfile.claudeAnswers !== true || !mapped.unresolved.some((entry) => entry.field.required)) return mapped;
+      if (!claudeClient) { claudeNotes = ['Claude answers are on, but no Anthropic API key is configured.']; return mapped; }
+      try {
+        // Button dropdowns only list their options once opened.
+        for (const { field } of mapped.unresolved) if (field.isCustomDropdown && !field.options?.length) field.options = await api.readDropdownOptions(context, field.selector);
+        const answers = await api.answerUnmappedFields({ client: claudeClient, model: claudeModel, unresolved: mapped.unresolved, profile: effectiveProfile });
+        if (!answers.length) { claudeNotes = ['Claude gave no answer. Check the contact message and "Details Claude may use".']; return mapped; }
+        claudeUsed = true;
+        claudeNotes = [`Claude answered: ${answers.map((answer) => `${answer.field.label || answer.field.name || answer.selector} = "${answer.value.slice(0, 80)}"`).join('; ')}.`];
+        const answered = new Set(answers.map((answer) => answer.selector));
+        return { ...mapped, mappings: [...mapped.mappings, ...answers], unresolved: mapped.unresolved.filter((entry) => !answered.has(entry.field.selector)) };
+      } catch (error) {
+        logger.warn('Claude could not answer the form questions', { url: row.url, reason: error.message });
+        // The API's own sentence (e.g. low credit) reads better than the raw JSON in error.message.
+        claudeNotes = [`Claude could not answer the extra questions: ${String(error.error?.error?.message ?? error.message).slice(0, 200)}`];
+        return mapped;
+      }
+    };
+    // A site that stops at filling must still say what Claude did, otherwise an API problem stays invisible.
+    const addClaudeNotesTo = (error) => { if (error && claudeNotes.length) error.message = `${error.message} ${claudeNotes.join(' ')}`; };
     const prepareForm = async (formExtraction) => {
       const forms = Array.isArray(formExtraction) ? formExtraction : formExtraction.forms;
       const form = Array.isArray(formExtraction) ? api.selectContactForm(forms).selected : formExtraction.selectedForm ?? api.selectContactForm(forms).selected;
       const formContext = Array.isArray(formExtraction) ? page : formExtraction.context ?? page;
       stage = 'field_mapping';
-      const mapped = await api.mapFieldsWithClaudeFallback({ fields: form.fields, profile: effectiveProfile, client: claudeClient, model: claudeModel });
+      let mapped = await api.mapFieldsWithClaudeFallback({ fields: form.fields, profile: effectiveProfile, client: claudeClient, model: claudeModel });
       claudeUsed ||= mapped.claudeUsed === true;
+      mapped = await addClaudeAnswers(mapped, formContext);
       // Fields that could not be mapped. Also fields skipped only because their NAME looked sensitive; the registry itself
       // refuses anything truly protected (password, payment, CAPTCHA, consent) and reports why.
       await suggest([
@@ -193,7 +222,7 @@ export async function processWebsite(row, options = {}) {
     let fill;
     try { fill = await fillCurrentForm(); }
     catch (error) {
-      if (!staleSelectorFailure(error)) { annotateError(error, await recordFillFailure(error.code === 'MANUAL_REVIEW' ? (error.reasons ?? []).filter((reason) => reason.code === 'AMBIGUOUS_REQUIRED_FIELD').map((reason) => ({ ...reason, field: form.fields.find((candidate) => candidate.selector === reason.selector) })) : error)); throw error; }
+      if (!staleSelectorFailure(error)) { annotateError(error, await recordFillFailure(error.code === 'MANUAL_REVIEW' ? (error.reasons ?? []).filter((reason) => reason.code === 'AMBIGUOUS_REQUIRED_FIELD').map((reason) => ({ ...reason, field: form.fields.find((candidate) => candidate.selector === reason.selector) })) : error)); addClaudeNotesTo(error); throw error; }
     }
     const staleField = fill?.failed?.some((result) => ['field-not-found', 'field-not-found-after-fill'].includes(result.reason));
     if (!fill || staleField) {
@@ -210,11 +239,11 @@ export async function processWebsite(row, options = {}) {
       try { fill = await fillCurrentForm(); }
       catch (error) {
         const details = error.code === 'MANUAL_REVIEW' ? (error.reasons ?? []).filter((reason) => reason.code === 'AMBIGUOUS_REQUIRED_FIELD').map((reason) => ({ ...reason, field: form.fields.find((candidate) => candidate.selector === reason.selector) })) : error;
-        annotateError(error, await recordFillFailure(details, { retried: true, freshForm: form })); throw error;
+        annotateError(error, await recordFillFailure(details, { retried: true, freshForm: form })); addClaudeNotesTo(error); throw error;
       }
     }
     // Non-required fields that failed are not fatal, but they must not disappear silently either.
-    const notes = [];
+    const notes = [...claudeNotes];
     const optionalFailures = (fill.failed ?? []).filter((result) => result.mapping?.field && result.mapping.field.required !== true);
     if (optionalFailures.length) {
       await recordFillFailure(optionalFailures.map((result) => ({ field: result.mapping.field, selector: result.mapping.selector, reason: result.reason })), { retried: true, freshForm: form });
@@ -264,6 +293,12 @@ export async function processWebsite(row, options = {}) {
     if (!dryRun) { stage = 'success_screenshot'; screenshot = await api.captureScreenshot({ page, runId, rowNumber: row.rowNumber, stage: 'success' }); }
     return { status: 'Success', reason: [dryRun ? (widgetReceipt ? 'Dry run completed; form was not submitted. CAPTCHA response acceptance was not tested.' : 'Dry run completed; form was not submitted.') : '', ...notes].filter(Boolean).join(' '), screenshot, contactPageUrl, claudeUsed, verificationEvidence: submission.verificationEvidence, dryRun, metrics: { mappedFields: mapped.mappings.length, filledFields: fill.filled.length, unresolvedFields: mapped.unresolved.length, captchaMethod: captcha?.method ?? null }, captcha: describeCaptcha(captchaTypes, captchaOutcomes), captchaType: captchaTypes.join(',') };
   } catch (error) {
+    // Reopening the page is safe before submission, but could duplicate a request afterward.
+    if (!signal?.aborted && PAGE_CONTEXT_RACE.test(error?.message ?? '') && !error.submissionStarted && !['submission', 'success_screenshot'].includes(stage)) {
+      error.code = 'PAGE_CONTEXT_CHANGED';
+      error.stage = 'page_load';
+      error.retryable = true;
+    }
     if (captchaTypes.length) {
       const outcomes = { ...captchaOutcomes };
       for (const type of captchaTypes) outcomes[type] ??= CAPTCHA_TYPES[type]?.needsPerson ? 'needs_person' : stage === 'captcha' ? 'failed' : 'not_reached';
@@ -272,5 +307,5 @@ export async function processWebsite(row, options = {}) {
     error.stage ||= stage; error.contactPageUrl ||= contactPageUrl; error.claudeUsed ||= claudeUsed || claudeTracker?.get(row.url)?.claudeUsed === true;
     if (!error.screenshot && page) { try { error.screenshot = await api.captureScreenshot({ page, runId, rowNumber: row.rowNumber, stage: error.code === 'MANUAL_REVIEW' ? 'manual-review' : 'failed' }); } catch { /* Preserve the original processing error. */ } }
     throw error;
-  } finally { if (page) await manager.safeClosePage(page); }
+  } finally { if (onAbort) signal?.removeEventListener?.('abort', onAbort); if (page) await manager.safeClosePage(page); }
 }//

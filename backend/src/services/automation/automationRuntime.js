@@ -20,7 +20,7 @@ export const resolveRunCredentials = (configuration) => (configuration?.googleAc
 
 export function buildRunConfiguration(body = {}) {
   const dryRun=body.dryRun!==false;
-  return { spreadsheetId: body.spreadsheetId ? extractSpreadsheetId(body.spreadsheetId) : env.googleSheetId, sheetName: body.sheetName ?? env.googleSheetTab, batchSize: body.batchSize ?? env.batchSize, concurrency: body.concurrency ?? 3, timeoutSeconds: body.timeoutSeconds ?? 45, browserMode: body.browserMode ?? (env.headless ? 'headless' : 'visible'), dryRun, liveConfirmed: body.liveConfirmed === true, contactProfile: body.contactProfile ?? {}, ...(body.googleAccountId ? { googleAccountId: body.googleAccountId } : {}) };
+  return { spreadsheetId: body.spreadsheetId ? extractSpreadsheetId(body.spreadsheetId) : env.googleSheetId, sheetName: body.sheetName ?? env.googleSheetTab, batchSize: body.batchSize ?? env.batchSize, concurrency: body.concurrency ?? 3, timeoutSeconds: body.timeoutSeconds ?? 45, siteTimeoutSeconds: body.siteTimeoutSeconds ?? 240, browserMode: body.browserMode ?? (env.headless ? 'headless' : 'visible'), dryRun, liveConfirmed: body.liveConfirmed === true, contactProfile: body.contactProfile ?? {}, ...(body.googleAccountId ? { googleAccountId: body.googleAccountId } : {}) };
 }
 
 export function launchAutomationRun(runId) {

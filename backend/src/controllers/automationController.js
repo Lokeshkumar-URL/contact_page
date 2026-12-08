@@ -6,6 +6,7 @@ import { buildRunConfiguration, launchAutomationRun, resolveRunCredentials } fro
 export async function start(request, response, next) {
   try {
     const config = buildRunConfiguration(request.body);
+    if (!config.dryRun && !String(config.contactProfile.message ?? '').trim()) throw new AppError(400, 'MESSAGE_REQUIRED', 'Write your contact message and save the contact profile before a live run.');
     // Remember who started the run so their saved Google account can be opened later, and fail early if it is not theirs.
     if (config.googleAccountId) { config.googleOwnerId = request.user?.id; await resolveRunCredentials(config); }
     const run=createRun(config); run.startedBy = request.user?.id; response.status(202).json(run); launchAutomationRun(run.runId);

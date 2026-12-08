@@ -32,6 +32,10 @@ test('hidden forms are excluded and only safe in-page sales/demo CTAs are select
     { index: 1, tag: 'BUTTON', text: 'Request a demo', type: 'submit', visible: true },
     { index: 2, tag: 'A', text: 'See demo', href: '#', visible: true },
   ]), 2);
+  assert.equal(selectContactFormAction([
+    { index: 3, tag: 'BUTTON', text: 'Subscribe for Updates', type: 'button', visible: true },
+    { index: 4, tag: 'BUTTON', text: 'General Inquiries', type: 'button', visible: true },
+  ]), 4);
   assert.equal(selectContactFormAction([{ index: 3, tag: 'A', text: 'Contact Sales', href: 'https://other.example/contact', visible: true }]), null);
 });
 

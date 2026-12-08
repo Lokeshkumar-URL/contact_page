@@ -4,7 +4,7 @@ const MIN_FORM_SCORE = 25;
 let contactActionId = 0;
 
 export function selectContactFormAction(candidates = []) {
-  const actionPattern = /\b(?:get|request|see|book|schedule)\s+(?:a\s+)?demo\b|\b(?:contact|talk to)\s+sales\b|\bcontact us\b|\bget in touch\b|\breach out\b/i;
+  const actionPattern = /\b(?:get|request|see|book|schedule)\s+(?:a\s+)?demo\b|\b(?:contact|talk to)\s+sales\b|\bcontact us\b|\bgeneral inquiries?\b|\bget in touch\b|\breach out\b|\b(?:get|request|free)\s+(?:a\s+)?(?:free\s+)?(?:quote|estimate|consultation)\b|\bsend (?:us )?a message\b|\bemail us\b|\benquire now\b|\binquire now\b|\blet'?s talk\b|^\s*contact\s*$/i;
   const eligible = candidates.filter((candidate) => {
     if (!candidate.visible || candidate.disabled || candidate.insideForm) return false;
     if (candidate.tag === 'BUTTON' && candidate.type === 'submit') return false;
@@ -92,8 +92,11 @@ async function revealContactForm(page, timeout) {
   }, { operation: 'mark-contact-form-cta', index, token });
   if (!marked) return;
   const selector = `[data-contact-automation-reveal="${token}"]`;
-  await page.waitForSelector(selector, { visible: true, timeout: Math.min(timeout, 3000) });
-  await page.click(selector);
+  // Opening the form is a best effort: a button that moved or is covered must not fail the whole website.
+  try {
+    await page.waitForSelector(selector, { visible: true, timeout: Math.min(timeout, 3000) });
+    await page.click(selector);
+  } catch { return; }
   if (typeof page.waitForFunction === 'function') {
     await page.waitForFunction(() => [...document.querySelectorAll('input:not([type="hidden"]),textarea,select')].some((element) => {
       const box = element.getBoundingClientRect();
@@ -122,14 +125,18 @@ async function extractFormsFromContext(page, timeout) {
   const extracted = await page.evaluate(() => {
     const clean = (value) => String(value ?? '').replace(/\s+/g, ' ').trim();
     const textFromIds = (ids) => clean(String(ids ?? '').split(/\s+/).map((id) => document.getElementById(id)?.textContent).filter(Boolean).join(' '));
-    const getLabel = (control) => clean(control.labels?.length ? [...control.labels].map((label) => label.textContent).join(' ') : control.closest('label')?.textContent);
+    const labelText = (label) => { const copy = label.cloneNode(true); copy.querySelectorAll('select,option,textarea,script,style').forEach((node) => node.remove()); return copy.textContent; };
+    const getLabel = (control) => clean(control.labels?.length ? [...control.labels].map(labelText).join(' ') : control.closest('label') ? labelText(control.closest('label')) : '');
     const accessibleName = (control) => clean(control.getAttribute('aria-label') || textFromIds(control.getAttribute('aria-labelledby')) || getLabel(control) || control.getAttribute('placeholder') || control.getAttribute('name'));
     const isFieldVisible = (control) => {
       const box = control.getBoundingClientRect();
       if (box.width <= 0 || box.height <= 0) return false;
       for (let element = control; element && element !== document.body; element = element.parentElement) {
         const style = getComputedStyle(element);
-        if (style.visibility === 'hidden' || style.display === 'none' || style.opacity === '0') return false;
+        // Elfsight floating-label widgets keep real fields transparent until focused. Only that widget is excused:
+        // elsewhere a transparent field is often a spam trap that must stay empty.
+        const floatingLabel = style.opacity === '0' && element.classList.contains('es-text-control-base-input-wrapper');
+        if (style.visibility === 'hidden' || style.display === 'none' || (style.opacity === '0' && !floatingLabel)) return false;
       }
       return true;
     };
@@ -162,6 +169,9 @@ async function extractFormsFromContext(page, timeout) {
       // data-attribute (which a framework re-render removes, leaving a stale selector).
       const uniqueSelector = (selector) => { try { return document.querySelectorAll(selector).length === 1; } catch { return false; } };
       const selectorFor = (control, type, fieldIndex) => {
+        // Wix renumbers a dropdown button's id after every choice; its label reference stays the same.
+        const labelledBy = type === 'combobox' && control.tagName === 'BUTTON' && control.getAttribute('aria-labelledby');
+        if (labelledBy) { const byLabel = `button[aria-labelledby="${CSS.escape(labelledBy)}"]`; if (uniqueSelector(byLabel)) return byLabel; }
         if (control.id) { const byId = `#${CSS.escape(control.id)}`; if (uniqueSelector(byId)) return byId; }
         const name = control.getAttribute('name');
         if (name) {
@@ -172,17 +182,19 @@ async function extractFormsFromContext(page, timeout) {
         return `[data-contact-automation-field="${formIndex}-${fieldIndex}"]`;
       };
       const controls = [...form.querySelectorAll('input,textarea,select,button,[role="button"]')].filter((control) => control.tagName !== 'BUTTON' || !control.closest('[role="listbox"],[role="menu"]'));
-      const fieldElements = controls.filter((control) => ['INPUT','TEXTAREA','SELECT'].includes(control.tagName) && !['submit','button','reset','image'].includes((control.getAttribute('type') || '').toLowerCase()));
+      // Wix builds its dropdowns from a <button>, with no <select> or <input> behind it.
+      const isButtonDropdown = (control) => control.matches('button[data-hook="dropdown-base"][role="combobox"]') && !/country code|dial/i.test(control.getAttribute('aria-label') || '');
+      const fieldElements = controls.filter((control) => isButtonDropdown(control) || (['INPUT','TEXTAREA','SELECT'].includes(control.tagName) && !['submit','button','reset','image'].includes((control.getAttribute('type') || '').toLowerCase())));
       const fields = fieldElements.map((control, fieldIndex) => {
-        const tag = control.tagName.toLowerCase(); const type = tag === 'input' ? (control.getAttribute('type') || 'text').toLowerCase() : tag;
+        const tag = control.tagName.toLowerCase(); const type = tag === 'input' ? control.type || 'text' : tag === 'button' ? 'combobox' : tag; // the browser reads unknown types ("shortText") as text
         const groupLabel = clean(control.closest('fieldset')?.querySelector('legend')?.textContent || control.closest('[role="group"],[role="radiogroup"]')?.getAttribute('aria-label'));
         const visible = isFieldVisible(control);
         control.setAttribute('data-contact-automation-field', `${formIndex}-${fieldIndex}`);
         return {
           index: fieldIndex, selector: selectorFor(control, type, fieldIndex),
-          tag, type, name: control.getAttribute('name') || '', id: control.id || '', label: getLabel(control), groupLabel, accessibleName: accessibleName(control),
+          tag, type, name: control.getAttribute('name') || '', id: control.id || '', label: getLabel(control) || (tag === 'button' ? textFromIds(control.getAttribute('aria-labelledby')) : ''), groupLabel, accessibleName: accessibleName(control),
           placeholder: control.getAttribute('placeholder') || '', autocomplete: control.getAttribute('autocomplete') || '', ariaDescribedBy: control.getAttribute('aria-describedby') || '',
-          required: control.required || control.getAttribute('aria-required') === 'true', disabled: control.disabled, readOnly: control.readOnly, visible, checked: ['checkbox','radio'].includes(type) ? control.checked : undefined,
+          required: control.required || control.getAttribute('aria-required') === 'true' || /(?:\*|\(required\)|\[required\])\s*$/i.test(getLabel(control) || (tag === 'button' ? textFromIds(control.getAttribute('aria-labelledby')) : '') || control.getAttribute('aria-label') || control.getAttribute('placeholder') || ''), disabled: control.disabled, readOnly: control.readOnly, visible, checked: ['checkbox','radio'].includes(type) ? control.checked : undefined,
           fillable: visible && !control.disabled && !control.readOnly && !['hidden','submit','button','reset','image','file'].includes(type), isCustomDropdown: control.getAttribute('role') === 'combobox' || control.getAttribute('aria-haspopup') === 'listbox',
           options: tag === 'select' ? [...control.options].map((option) => ({ value: option.value, text: clean(option.textContent), disabled: option.disabled })) : [],
         };
@@ -284,12 +296,41 @@ async function extractFormsFromContext(page, timeout) {
   return { forms: ranked, selectedForm: selected, pageHasCaptcha: extracted.pageHasCaptcha, hasCaptcha: extracted.pageHasCaptcha || selected.hasCaptcha, captchaKind: selected.captchaKind ?? extracted.pageCaptchaKind ?? null, unsupportedMultiStep: selected.unsupportedMultiStep, context: page, frameUrl: typeof page.url === 'function' ? page.url() : '' };
 }
 
-const FORM_FRAME_URL = /emailmeform|hubspot|hsforms|jotform|typeform|formstack|marketo|pardot|salesforce|wufoo|cognitoforms|zohopublic|forms\.zoho|123formbuilder|paperform|tally\.so|formsite|pipedrive|webforms|forms\./i;
+const NAVIGATION_RACE = /execution context was destroyed|cannot find context|frame (?:was )?detached|detached frame|target closed|navigat/i;
+async function extractWithNavigationRetry(context, timeout, attempts = 3) {
+  let lastError;
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    try { return await extractFormsFromContext(context, timeout); }
+    catch (error) {
+      if (error instanceof FormNotFoundError || error instanceof ManualReviewError || !NAVIGATION_RACE.test(error?.message ?? '')) throw error;
+      lastError = error;
+      // The page is redirecting or reloading: wait for it to settle, then extract again from the new document.
+      if (typeof context.waitForFunction === 'function') await context.waitForFunction(() => document.readyState === 'complete', { timeout: 8000, polling: 200 }).catch(() => {});
+      await new Promise((resolve) => setTimeout(resolve, 600 * attempt));
+    }
+  }
+  throw lastError;
+}
+
+const FORM_FRAME_URL = /emailmeform|hubspot|hsforms|jotform|typeform|formstack|marketo|pardot|salesforce|wufoo|cognitoforms|zohopublic|forms\.zoho|123formbuilder|paperform|tally\.so|formsite|pipedrive|webforms|forms\.|honeybook|filesusr\.com\/html/i;
 const FORM_FRAME_HINT = /\bform\b|hsforms|hubspot/i;
 const NON_FORM_FRAME_URL = /recaptcha|hcaptcha|challenges\.cloudflare|youtube|vimeo|google\.com\/maps|maps\.google|doubleclick|googletagmanager|googlesyndication|facebook|twitter|linkedin\.com\/(?!.*form)|stripe|intercom|drift|zendesk|hotjar|calendly/i;
 
-export async function extractForms({ page, timeout = 5000 } = {}) {
-  if (!page) throw new TypeError('A Puppeteer page is required.');
+// Many sites (HubSpot, Marketo, Pardot embeds) only build the form once it is scrolled into view.
+async function scrollThroughPage(page) {
+  if (typeof page.evaluate !== 'function') return false;
+  try {
+    return await page.evaluate(async () => {
+      const pause = () => new Promise((resolve) => setTimeout(resolve, 250));
+      const step = Math.max(400, window.innerHeight * 0.8);
+      for (let y = 0, count = 0; y < document.documentElement.scrollHeight && count < 25; y += step, count += 1) { window.scrollTo(0, y); await pause(); }
+      window.scrollTo(0, document.documentElement.scrollHeight); await pause(); await pause();
+      return true;
+    }) === true;
+  } catch { return false; }
+}
+
+async function collectForms(page, timeout) {
   const contexts = [{ context: page, timeout }];
   if (typeof page.frames === 'function') {
     const main = page.mainFrame?.();
@@ -299,7 +340,9 @@ export async function extractForms({ page, timeout = 5000 } = {}) {
       let frameHint = typeof frame.name === 'function' ? frame.name() : '';
       if (/^about:(?:blank|srcdoc)(?:#.*)?$/i.test(url)) {
         if (typeof frame.frameElement !== 'function') continue;
-        const element = await frame.frameElement();
+        let element = null;
+        try { element = await frame.frameElement(); } catch { element = null; }
+        if (!element) continue; // the frame was detached while the page was loading
         try {
           frameHint += ` ${await element.evaluate((iframe) => [
             iframe.id,
@@ -308,8 +351,8 @@ export async function extractForms({ page, timeout = 5000 } = {}) {
             iframe.className,
             iframe.getAttribute('src'),
           ].filter(Boolean).join(' '))}`;
-        } finally {
-          await element.dispose();
+        } catch { continue; } finally {
+          await element.dispose?.().catch(() => {});
         }
         if (!FORM_FRAME_HINT.test(frameHint)) continue;
       } else if (!/^https?:/i.test(url)) continue;
@@ -322,9 +365,17 @@ export async function extractForms({ page, timeout = 5000 } = {}) {
   }
   const candidates = [];
   for (const { context, timeout: contextTimeout } of contexts) {
-    try { candidates.push(await extractFormsFromContext(context, contextTimeout)); }
+    try { candidates.push(await extractWithNavigationRetry(context, contextTimeout)); }
     catch (error) { if (!(error instanceof FormNotFoundError) && context === page) throw error; }
   }
+  return candidates;
+}
+
+export async function extractForms({ page, timeout = 5000 } = {}) {
+  if (!page) throw new TypeError('A Puppeteer page is required.');
+  let candidates = await collectForms(page, timeout);
+  // Nothing yet: scroll to trigger lazy-loaded forms and look once more (frames are listed again).
+  if (!candidates.length && await scrollThroughPage(page)) candidates = await collectForms(page, timeout);
   if (!candidates.length) throw new FormNotFoundError();
   return candidates.sort((left,right)=>right.selectedForm.score-left.selectedForm.score)[0];
 }

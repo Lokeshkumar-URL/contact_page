@@ -14,6 +14,8 @@ export const DEFAULT_CONTACT_PROFILE = Object.freeze({
   contactPurpose: '',
   existingCustomer: '',
   customFields: [],
+  claudeAnswers: false,
+  answerFacts: '',
 });
 
 const requiredFields = {

@@ -1,4 +1,4 @@
-import { SUCCESS, countSuccessPhrases, verifySubmission } from './submissionVerifier.js';
+import { SUCCESS, countSuccessPhrases, markFilledForm, verifySubmission } from './submissionVerifier.js';
 
 const startedSubmissions = new Set();
 const SUCCESS_PATTERN = SUCCESS;
@@ -41,11 +41,49 @@ export function scoreSubmitButton(button = {}) {
 }
 
 export function selectSubmitButton(form = {}) {
-  const buttons = (form.submitButtons ?? []).filter((button) => !button.disabled && button.selector);
+  const all = (form.submitButtons ?? []).filter((button) => button.selector);
+  // Forms often start with a disabled Send button that only enables once the fields are filled, so fall back to those.
+  const enabled = all.filter((button) => !button.disabled);
+  const buttons = enabled.length ? enabled : all;
   if (buttons.length === 1) return buttons[0];
   const ranked = buttons.map((button) => ({ button, score: scoreSubmitButton(button) })).sort((left, right) => right.score - left.score);
-  if (!ranked.length || ranked[0].score < 60 || ranked[0].score === ranked[1]?.score) return null;
+  if (!ranked.length || ranked[0].score < 60) return null;
+  // Duplicate buttons (desktop + mobile copies, or a repeated "Send") with the same label are the same action: take the first.
+  if (ranked[0].score === ranked[1]?.score && buttonText(ranked[0].button) !== buttonText(ranked[1].button)) return null;
   return ranked[0].button;
+}
+
+async function waitUntilEnabled(page, selector, timeout = 6000) {
+  if (typeof page?.waitForFunction !== 'function') return;
+  await page.waitForFunction((target) => { const element = document.querySelector(target); return !element || !(element.disabled || element.getAttribute('aria-disabled') === 'true'); }, { timeout, polling: 200 }, selector).catch(() => {});
+}
+
+// A newsletter or cookie popup that opens late swallows the click, so the form is never sent. Closes (or hides)
+// fixed overlays sitting on the button. Returns 'covered' only if one is still there afterwards.
+async function uncoverButton(page, selector) {
+  if (typeof page?.evaluate !== 'function') return 'clear';
+  return page.evaluate(async (target) => {
+    const button = document.querySelector(target); if (!button) return 'clear';
+    const overlayOnButton = () => {
+      button.scrollIntoView({ block: 'center', inline: 'center' });
+      const box = button.getBoundingClientRect();
+      const top = document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2);
+      if (!top || button.contains(top) || top.contains(button)) return null;
+      for (let node = top; node && node !== document.body; node = node.parentElement) {
+        if (getComputedStyle(node).position === 'fixed') return node.contains(button.form ?? button) ? null : node;
+      }
+      return null;
+    };
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      const overlay = overlayOnButton(); if (!overlay) return 'clear';
+      // A human-verification challenge is never hidden.
+      if (overlay.matches('iframe[src*="captcha" i]') || overlay.querySelector('iframe[src*="captcha" i],iframe[src*="challenge" i]')) return 'covered';
+      const close = overlay.querySelector('[aria-label*="close" i],button[class*="close" i],[class*="close" i][role="button"]');
+      if (close && attempt === 0) close.click(); else overlay.style.setProperty('display', 'none', 'important');
+      await new Promise((resolve) => setTimeout(resolve, 300));
+    }
+    return overlayOnButton() ? 'covered' : 'clear';
+  }, selector).catch(() => 'clear');
 }
 
 async function defaultCapture(page, screenshotPath) {
@@ -80,12 +118,15 @@ export async function submitForm({ page, form = {}, dryRun = true, liveConfirmed
   if (dryRun) return { status: 'Dry Run', clicked: false, screenshot, verificationEvidence: 'Form filled and validated; submission skipped.', claudeAttempted, claudeUsed };
   if (liveConfirmed !== true) throw new SubmissionError('Live submission requires explicit confirmation.', { code: 'LIVE_CONFIRMATION_REQUIRED' });
   if (startedSubmissions.has(key)) throw new SubmissionUncertainError('This submission was already started; a duplicate click was blocked.', [{ code: 'DUPLICATE_CLICK_BLOCKED', submissionKey: key }]);
+  if (await uncoverButton(page, button.selector) === 'covered') throw new SubmissionError('Not sent: a popup is covering the submit button.');
   startedSubmissions.add(key);
-  const initialUrl = page.url?.() ?? ''; const baselineSuccessCount = await countSuccessPhrases(page);
-  try { await page.click(button.selector); } catch (error) { throw new SubmissionUncertainError('The submit click outcome is uncertain; do not retry automatically.', [{ code: 'CLICK_OUTCOME_UNCERTAIN', message: error.message }]); }
+  const initialUrl = page.url?.() ?? ''; const baselineSuccessCount = await countSuccessPhrases(page); const filledBefore = await markFilledForm(page, form.selector);
+  try { await waitUntilEnabled(page, button.selector); await page.click(button.selector); } catch (error) { throw new SubmissionUncertainError('The submit click outcome is uncertain; do not retry automatically.', [{ code: 'CLICK_OUTCOME_UNCERTAIN', message: error.message }]); }
   let result;
-  try { result = await waitForResult(page, { formSelector: form.selector, initialUrl, timeout, baselineSuccessCount }); } catch (error) { throw new SubmissionUncertainError('No reliable submission result was detected; do not retry automatically.', [{ code: 'RESULT_TIMEOUT', message: error.message, waitedSeconds: Math.round(timeout / 1000) }]); }
-  if (result?.outcome !== 'success') throw new SubmissionUncertainError('The page did not provide reliable success confirmation; do not retry automatically.', [{ code: result?.outcome === 'validation-error' ? 'VALIDATION_AFTER_CLICK' : 'AMBIGUOUS_RESULT', evidence: result?.evidence ?? '' }]);
+  try { result = await waitForResult(page, { formSelector: form.selector, initialUrl, timeout, baselineSuccessCount, filledBefore }); } catch (error) { throw new SubmissionUncertainError('No reliable submission result was detected; do not retry automatically.', [{ code: 'RESULT_TIMEOUT', message: error.message, waitedSeconds: Math.round(timeout / 1000) }]); }
+  // Say what the page actually showed, so a rejected message can be told apart from a merely unconfirmed one.
+  const shown = result?.outcome === 'validation-error' ? ` The website showed an error, so it was probably not sent: "${String(result.evidence ?? '').replace(/\s+/g, ' ').trim().slice(0, 250)}"` : result?.outcome === 'url-changed' ? ' The page moved but showed no thank-you message.' : '';
+  if (result?.outcome !== 'success') throw new SubmissionUncertainError(`The page did not provide reliable success confirmation; do not retry automatically.${shown}`, [{ code: result?.outcome === 'validation-error' ? 'VALIDATION_AFTER_CLICK' : 'AMBIGUOUS_RESULT', evidence: result?.evidence ?? '' }]);
   return { status: 'Success', clicked: true, screenshot, verificationEvidence: result.evidence, claudeAttempted, claudeUsed };
 }
 

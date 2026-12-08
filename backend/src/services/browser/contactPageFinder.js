@@ -2,7 +2,9 @@ import { FormNotFoundError } from './formExtractor.js';
 
 const RELIABLE_SCORE = 55;
 const UNCERTAIN_SCORE = 25;
-export const COMMON_CONTACT_PATHS = ['/contact', '/contact-us', '/contactus', '/get-in-touch', '/contact-sales', '/about/contact', '/company/contact', '/get-a-quote', '/request-quote', '/free-quote', '/quote', '/request-service', '/book-service', '/schedule-service', '/service-request', '/services/contact', '/estimate', '/enquiry', '/inquiry', '/book-a-demo', '/request-a-demo', '/schedule-a-demo', '/demo'];
+const ASSET_EXTENSION = /\.(?:jpe?g|png|gif|webp|svg|ico|bmp|avif|pdf|docx?|xlsx?|pptx?|zip|rar|mp4|mov|avi|mp3|wav|css|js|json|xml)$/i;
+const stripWww = (host) => host.toLowerCase().replace(/^www\./, '');
+export const COMMON_CONTACT_PATHS = ['/contact', '/contact-us', '/contactus', '/get-in-touch', '/contact-sales', '/about/contact', '/company/contact', '/get-a-quote', '/request-quote', '/free-quote', '/quote', '/request-service', '/book-service', '/schedule-service', '/service-request', '/services/contact', '/estimate', '/enquiry', '/inquiry', '/book-a-demo', '/request-a-demo', '/schedule-a-demo', '/demo', '/contact.html', '/contact.php', '/contact-us.html', '/contactus.html', '/contact/', '/request-a-quote', '/get-a-free-quote', '/free-estimate', '/book-now', '/hire-us', '/inquire', '/contact-me'];
 
 export class ContactPageNotFoundError extends Error {
   constructor(message = 'No reliable contact page was found.') { super(message); this.name = 'ContactPageNotFoundError'; this.code = 'CONTACT_PAGE_NOT_FOUND'; this.stage = 'contact_discovery'; this.retryable = false; }
@@ -11,7 +13,9 @@ export class ContactPageNotFoundError extends Error {
 export function normalizeCandidate(candidate, baseUrl) {
   try {
     const url = new URL(candidate.href, baseUrl); const base = new URL(baseUrl);
-    if (!['http:', 'https:'].includes(url.protocol) || url.origin !== base.origin) return null;
+    if (!['http:', 'https:'].includes(url.protocol)) return null;
+    // www.example.com and example.com (and http/https) are the same website; a different registrable host is not.
+    if (stripWww(url.hostname) !== stripWww(base.hostname) || ASSET_EXTENSION.test(url.pathname)) return null;
     url.hash = ''; return { url: url.href, text: String(candidate.text ?? '').replace(/\s+/g, ' ').trim(), context: candidate.context ?? 'body' };
   } catch { return null; }
 }
@@ -59,7 +63,9 @@ async function tryCommonPaths(page, baseUrl, paths, timeout) {
     try {
       const response = await page.goto(requestedUrl, { waitUntil: 'domcontentloaded', timeout });
       const finalUrl = page.url(); const valid = normalizeCandidate({ href: finalUrl, text: path, context: 'common-path' }, baseUrl);
-      if (valid && (!response || response.status() < 400)) return { ...scoreContactCandidate(valid), score: 90, reasons: ['common-path-success'] };
+      // A missing page that silently redirects to the homepage is not a contact page.
+      const landedOnHome = new URL(finalUrl).pathname.replace(/\/+$/, '') === '' && new URL(requestedUrl).pathname.replace(/\/+$/, '') !== '';
+      if (valid && !landedOnHome && (!response || response.status() < 400)) return { ...scoreContactCandidate(valid), score: 90, reasons: ['common-path-success'] };
     } catch { /* Try the next safe path. */ }
   }
   return null;

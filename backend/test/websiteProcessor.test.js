@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { processWebsite } from '../src/services/automation/websiteProcessor.js';
+import { executeWithRetry, isSafeToRetry } from '../src/services/automation/retryPolicy.js';
 
 function fixture({ failureAt } = {}) {
   const calls = []; const page = { current: 'about:blank', url() { return this.current; } };
@@ -57,6 +58,34 @@ test('pipeline preserves stage, captures failure evidence, and always closes the
   const setup = fixture({ failureAt: 'fill' });
   await assert.rejects(() => processWebsite({ url: 'https://example.com', rowNumber: 4 }, { runId: 'run-3', config: { dryRun: true }, browserManager: setup.manager, services: setup.services }), (error) => error.code === 'FIXTURE_FAILURE' && error.stage === 'form_filling' && error.screenshot === 'proof.png');
   assert.equal(setup.calls.at(-1), 'closePage');
+});
+
+test('page context loss before submission retries the run with a fresh page', async () => {
+  const setup = fixture();
+  let extractionAttempts = 0;
+  const extractForms = setup.services.extractForms;
+  setup.services.extractForms = async (...args) => {
+    extractionAttempts += 1;
+    if (extractionAttempts === 1) throw new Error('Execution context was destroyed, most likely because of a navigation.');
+    return extractForms(...args);
+  };
+  const result = await executeWithRetry(
+    () => processWebsite({ url: 'https://example.com', rowNumber: 26 }, { config: { dryRun: true }, browserManager: setup.manager, services: setup.services }),
+    undefined,
+    async () => {},
+  );
+  assert.equal(result.status, 'Success');
+  assert.equal(extractionAttempts, 2);
+  assert.equal(setup.calls.filter((call) => call === 'createPage').length, 2);
+});
+
+test('page context loss during submission is not marked retryable', async () => {
+  const setup = fixture();
+  setup.services.submitForm = async () => { throw new Error('Execution context was destroyed, most likely because of a navigation.'); };
+  await assert.rejects(
+    () => processWebsite({ url: 'https://example.com', rowNumber: 27 }, { config: { dryRun: false }, liveConfirmed: true, browserManager: setup.manager, services: setup.services }),
+    (error) => error.message.includes('Execution context was destroyed') && !isSafeToRetry(error, 1),
+  );
 });
 
 test('manual-review outcomes receive their own screenshot classification', async () => {

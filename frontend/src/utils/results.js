@@ -13,6 +13,7 @@ export const FAILURE_HINTS = Object.freeze({
   HTTP_ERROR: { label: 'Blocked or site error', hint: 'The site refused the visit (often bot protection). Open it and submit by hand.' },
   NAVIGATION_TIMEOUT: { label: 'Page too slow', hint: 'Increase the page timeout in Settings and retry.' },
   NAVIGATION_FAILED: { label: 'Could not open site', hint: 'The site did not load. Retry later.' },
+  PAGE_CONTEXT_CHANGED: { label: 'Page changed during detection', hint: 'The site navigated while its form was being checked. The run retries from a fresh page; if it continues, retry later.' },
   CONTACT_PAGE_NOT_FOUND: { label: 'No contact page', hint: 'No contact link was found. Paste the contact page URL directly into the sheet.' },
   FORM_NOT_FOUND: { label: 'No form found', hint: 'No fillable form was detected; the page may use email, phone, chat, or an embedded form that did not load. Paste a direct contact/demo form URL into the sheet and retry.' },
   CAPTCHA: { label: 'CAPTCHA', hint: 'Run in Visible browser mode to solve the CAPTCHA by hand when prompted.' },
